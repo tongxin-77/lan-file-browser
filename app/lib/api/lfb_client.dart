@@ -149,16 +149,23 @@ class LfbClient {
     return done.future;
   }
 
-  /// `POST /api/pair`：code 为 6 位 PIN 或二维码一次性码。
+  /// `POST /api/pair`：code 为 6 位 PIN 或二维码一次性码；[fingerprint] 为硬件指纹
+  /// （01 §3.4，取不到时不发）。
   Future<PairResult> pair({
     required String code,
     required String deviceName,
     required String deviceId,
+    String? fingerprint,
   }) async {
     final res = await _send(
       'POST',
       '/api/pair',
-      body: {'code': code, 'deviceName': deviceName, 'deviceId': deviceId},
+      body: {
+        'code': code,
+        'deviceName': deviceName,
+        'deviceId': deviceId,
+        'fingerprint': ?fingerprint,
+      },
     );
     return PairResult.fromJson(_json(res));
   }

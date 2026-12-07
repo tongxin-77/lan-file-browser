@@ -9,6 +9,7 @@ import '../models/connect_uri.dart';
 import '../models/server.dart';
 import '../services/discovery.dart';
 import '../services/platform.dart';
+import '../services/server_store.dart';
 import '../theme.dart';
 import '../widgets/lamp_glow.dart';
 import 'scan_page.dart';
@@ -108,7 +109,7 @@ class _ConnectPageState extends State<ConnectPage> {
           '二维码里的地址都连不上。请确认手机与电脑在同一网络、防火墙已放行，或手动输入电脑 IP',
         );
       }
-      await _pair(ip, c.port, c.code, ips: c.ips);
+      await _pair(ip, c.port, c.code, c.serverId, ips: c.ips);
     });
   }
 
@@ -124,12 +125,13 @@ class _ConnectPageState extends State<ConnectPage> {
     }
     final (host, port) = hp;
     await _run(() async {
-      await LfbClient(host: host, port: port).ping();
+      final info = await LfbClient(host: host, port: port).ping();
       final picked = _picked;
       await _pair(
         host,
         port,
         _pin.text,
+        info.id,
         ips: picked != null && picked.from == host ? picked.ips : const [],
       );
     });
@@ -138,13 +140,14 @@ class _ConnectPageState extends State<ConnectPage> {
   Future<void> _pair(
     String host,
     int port,
-    String code, {
+    String code,
+    String serverId, {
     List<String> ips = const [],
   }) async {
-    final result = await LfbClient(host: host, port: port).pair(
-      code: code,
-      deviceName: await PlatformService.deviceName(),
-      deviceId: await serverStore.deviceId(),
+    final result = await pairDevice(
+      LfbClient(host: host, port: port),
+      code,
+      serverId,
     );
     final server = SavedServer(
       serverId: result.serverId,
@@ -344,4 +347,22 @@ class _ConnectPageState extends State<ConnectPage> {
       ),
     );
   }
+}
+
+/// 用 [code] 配对 [serverId]（二维码或 ping 得到）：上报硬件指纹，
+/// 并保存服务端确定的设备 ID，之后配对这台电脑时使用（01 §3.4）。
+Future<PairResult> pairDevice(
+  LfbClient client,
+  String code,
+  String serverId,
+) async {
+  final deviceId = await serverStore.deviceIdFor(serverId);
+  final result = await client.pair(
+    code: code,
+    deviceName: await PlatformService.deviceName(),
+    deviceId: deviceId,
+    fingerprint: pairFingerprint(await PlatformService.androidId(), serverId),
+  );
+  await serverStore.saveDeviceId(result.serverId, result.deviceId ?? deviceId);
+  return result;
 }

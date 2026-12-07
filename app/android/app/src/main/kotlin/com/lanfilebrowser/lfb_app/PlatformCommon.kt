@@ -13,6 +13,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import io.flutter.plugin.common.MethodCall
@@ -42,6 +43,10 @@ object PlatformCommon {
             "wifiAddress" -> result.success(wifiAddress(ctx))
             "isVpnActive" -> result.success(isVpnActive(ctx))
             "deviceName" -> result.success("${Build.MANUFACTURER} ${Build.MODEL}")
+            // 配对硬件指纹（docs/01-connection.md 3.4）：Android 8+ 按签名密钥 + 用户 + 设备，重装不变
+            "androidId" -> result.success(
+                Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID)
+            )
             // 手机文件夹同步（docs/08-sync.md 9.1、9.7）
             "hasAllFilesAccess" -> result.success(hasAllFilesAccess(ctx))
             "networkState" -> result.success(networkState(ctx))

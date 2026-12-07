@@ -80,6 +80,16 @@ class PlatformService {
     }
   }
 
+  /// `Settings.Secure.ANDROID_ID`（Android 8+ 按签名密钥 + 用户 + 设备，重装不变），
+  /// 只用于计算配对指纹（01 §3.4）；失败为 null。
+  static Future<String?> androidId() async {
+    try {
+      return await _channel.invokeMethod<String>('androidId');
+    } on Exception {
+      return null;
+    }
+  }
+
   /// 窗口 FLAG_SECURE：最近任务缩略图空白、禁止截屏（04 §8）。
   static Future<void> setSecure(bool on) async {
     try {

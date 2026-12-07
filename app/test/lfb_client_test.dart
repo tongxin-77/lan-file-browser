@@ -161,6 +161,35 @@ void main() {
         deviceId: 'dev-1',
       );
       expect((r.token, r.serverId, r.name), ('T', 'S', 'PC'));
+      expect(r.deviceId, isNull); // 旧服务端不返回 deviceId
+    });
+
+    test('pair 携带指纹并解析服务端确定的 deviceId（01 §3.4）', () async {
+      final client = LfbClient(
+        host: 'h',
+        port: 1,
+        httpClient: MockClient((req) async {
+          expect(jsonDecode(req.body), {
+            'code': '123456',
+            'deviceName': 'Pixel',
+            'deviceId': 'dev-new',
+            'fingerprint': 'f' * 64,
+          });
+          return jsonRes({
+            'token': 'T',
+            'serverId': 'S',
+            'name': 'PC',
+            'deviceId': 'dev-old',
+          });
+        }),
+      );
+      final r = await client.pair(
+        code: '123456',
+        deviceName: 'Pixel',
+        deviceId: 'dev-new',
+        fingerprint: 'f' * 64,
+      );
+      expect(r.deviceId, 'dev-old');
     });
   });
 

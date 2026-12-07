@@ -25,23 +25,28 @@ class PingInfo {
   final String? minAppVersion;
 }
 
-/// `POST /api/pair` 响应 `{token, serverId, name}`。
+/// `POST /api/pair` 响应 `{token, serverId, name, deviceId}`。
 class PairResult {
   const PairResult({
     required this.token,
     required this.serverId,
     required this.name,
+    this.deviceId,
   });
 
   factory PairResult.fromJson(Map<String, dynamic> j) => PairResult(
     token: j['token'] as String,
     serverId: j['serverId'] as String? ?? '',
     name: j['name'] as String? ?? '',
+    deviceId: j['deviceId'] as String?,
   );
 
   final String token;
   final String serverId;
   final String name;
+
+  /// 服务端实际使用的设备 ID（指纹认出同一台手机时为原设备 ID，01 §3.4）；旧服务端无此字段。
+  final String? deviceId;
 }
 
 /// 本地保存的已配对服务器（01 §6）；token 另存于 secure storage。

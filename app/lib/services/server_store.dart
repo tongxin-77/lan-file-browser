@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -95,7 +96,21 @@ class ServerStore {
     return id;
   }
 
+  /// 配对 [serverId] 时上报的设备 ID：该电脑返回过的设备 ID（01 §3.4，重装后可能是原设备 ID），
+  /// 没有则为本机 [deviceId]。
+  Future<String> deviceIdFor(String serverId) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_deviceIdKey(serverId)) ?? await deviceId();
+  }
+
+  /// 保存配对响应中服务端确定的设备 ID。
+  Future<void> saveDeviceId(String serverId, String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_deviceIdKey(serverId), id);
+  }
+
   static String _tokenKey(String serverId) => 'token_$serverId';
+  static String _deviceIdKey(String serverId) => 'deviceId_$serverId';
 
   static String _uuidV4() {
     final r = Random.secure();
@@ -106,4 +121,17 @@ class ServerStore {
     return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-'
         '${h.substring(16, 20)}-${h.substring(20)}';
   }
+}
+
+/// 已知无效的 ANDROID_ID（部分 Android 2.2 机型共用、模拟器 / 定制 ROM 的占位值）。
+const _invalidAndroidIds = {'9774d56d682e549c', '0', '0000000000000000'};
+
+/// 配对时上报的硬件指纹（01 §3.4）：sha256(ANDROID_ID + ":" + serverId) 的十六进制；
+/// ANDROID_ID 取不到、为空或为已知无效值，或 [serverId] 为空时返回 null（不上报，按新设备处理）。
+String? pairFingerprint(String? androidId, String serverId) {
+  final id = androidId?.trim() ?? '';
+  if (id.isEmpty || _invalidAndroidIds.contains(id) || serverId.isEmpty) {
+    return null;
+  }
+  return sha256.convert(utf8.encode('$id:$serverId')).toString();
 }
