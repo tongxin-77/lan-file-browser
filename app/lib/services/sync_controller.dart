@@ -124,6 +124,7 @@ class SyncController extends ChangeNotifier {
         }
         final res = await engine.run(
           task,
+          lease: held,
           shouldStop: () => _stop.contains(taskId) || held.lost || playing(),
           onProgress: (text, f) {
             r

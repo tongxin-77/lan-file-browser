@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 
-/// 同步文件状态（08 §9.4）。P2 只有保留模式：没有 verified / waiting_delete / deleted。
+/// 同步文件状态（08 §9.4）。删除模式（P4）只有 [waitingDelete] → [deleted] 一条删除边，
+/// 且只能由 `sync_delete.dart` 的 `deleteSyncedFile` 走。
 abstract final class SyncState {
   /// 已发现、尚未通过稳定性门槛（R5），还没有 sha256。
   static const observing = 'observing';
@@ -9,8 +10,14 @@ abstract final class SyncState {
   static const pending = 'pending';
   static const uploading = 'uploading';
 
-  /// 收到回执；保留模式下立即转为 [kept]（终态）。
+  /// 收到回执；保留模式下立即转为 [kept]（终态）；删除模式下等待首次 verify。
   static const uploaded = 'uploaded';
+
+  /// 删除模式：首次 verify ok，等待宽限期满（`delete_after`）。
+  static const waitingDelete = 'waiting_delete';
+
+  /// 已从手机删除（记录保留，见 `delete_log`）。
+  static const deleted = 'deleted';
 
   /// 保留：[SyncFile.reason] 为 null 表示正常（保留模式已上传），非 null 为异常原因
   /// （电脑不支持的文件名、对账异常等），不自动重传，只在本地文件变化或用户“重新上传”时回到 pending。
@@ -29,9 +36,13 @@ class SyncTask {
     required this.folder,
     required this.folderName,
     this.mode = 'keep',
+    this.graceDays = 7,
     this.wifiOnly = true,
     this.paused = false,
     this.pauseReason,
+    this.breaker = false,
+    this.breakerReason,
+    this.breakerAt,
     this.lastScanAt,
     this.lastSyncAt,
   });
@@ -44,9 +55,13 @@ class SyncTask {
     folder: r['folder']! as String,
     folderName: r['folder_name']! as String,
     mode: r['mode'] as String? ?? 'keep',
+    graceDays: r['grace_days'] as int? ?? 7,
     wifiOnly: (r['wifi_only'] as int? ?? 1) != 0,
     paused: (r['paused'] as int? ?? 0) != 0,
     pauseReason: r['pause_reason'] as String?,
+    breaker: (r['breaker'] as int? ?? 0) != 0,
+    breakerReason: r['breaker_reason'] as String?,
+    breakerAt: r['breaker_at'] as int?,
     lastScanAt: r['last_scan_at'] as int?,
     lastSyncAt: r['last_sync_at'] as int?,
   );
@@ -61,12 +76,24 @@ class SyncTask {
 
   /// 客户端路径第一段（08 §5.2，已合法化）。
   final String folderName;
+
+  /// `keep`（保留）/ `delete`（确认后删除）。
   final String mode;
+
+  /// 删除模式的宽限天数（0 = 确认后立即删）。
+  final int graceDays;
 
   /// 仅在不按流量计费的 Wi-Fi 下同步（08 §9.1，默认开）。
   final bool wifiOnly;
   final bool paused;
   final String? pauseReason;
+
+  /// 熔断（08 §9.6）：只停删除不停上传，需用户手动恢复。
+  final bool breaker;
+  final String? breakerReason;
+  final int? breakerAt;
+
+  bool get deleteMode => mode == 'delete';
   final int? lastScanAt;
   final int? lastSyncAt;
 }
@@ -91,6 +118,10 @@ class SyncFile {
     this.lastError,
     this.nextRetryAt,
     this.reason,
+    this.verifiedAt,
+    this.deleteAfter,
+    this.delEligible = false,
+    this.noDelete = false,
   });
 
   factory SyncFile.fromRow(Map<String, Object?> r) => SyncFile(
@@ -112,6 +143,10 @@ class SyncFile {
     lastError: r['last_error'] as String?,
     nextRetryAt: r['next_retry_at'] as int?,
     reason: r['reason'] as String?,
+    verifiedAt: r['verified_at'] as int?,
+    deleteAfter: r['delete_after'] as int?,
+    delEligible: (r['del_eligible'] as int? ?? 0) != 0,
+    noDelete: (r['no_delete'] as int? ?? 0) != 0,
   );
 
   final int taskId;
@@ -138,6 +173,72 @@ class SyncFile {
   final String? lastError;
   final int? nextRetryAt;
   final String? reason;
+
+  /// 首次 verify ok 的时间 / 宽限到期时间（Unix 毫秒）。
+  final int? verifiedAt;
+  final int? deleteAfter;
+
+  /// 在删除模式下上传（回执写入时任务为删除模式）：只有它为真的文件才可能被删（08 §9.4）。
+  final bool delEligible;
+
+  /// 永不删除（用户“重新上传”、取回的文件、删除前重算哈希不一致等）。
+  final bool noDelete;
+}
+
+/// 删除日志（08 §9.9），只增；`result` 先记 `pending`，删除后改 `ok` / `failed`。
+class DeleteLogEntry {
+  const DeleteLogEntry({
+    required this.id,
+    required this.taskId,
+    required this.src,
+    required this.shareId,
+    required this.shareName,
+    required this.serverId,
+    required this.remotePath,
+    required this.size,
+    required this.sha256,
+    required this.deletedAt,
+    required this.result,
+  });
+
+  factory DeleteLogEntry.fromRow(Map<String, Object?> r) => DeleteLogEntry(
+    id: r['id']! as int,
+    taskId: r['task_id']! as int,
+    src: r['src']! as String,
+    shareId: r['share_id']! as String,
+    shareName: r['share_name'] as String? ?? '',
+    serverId: r['server_id']! as String,
+    remotePath: r['remote_path'] as String? ?? '',
+    size: r['size']! as int,
+    sha256: r['sha256']! as String,
+    deletedAt: r['deleted_at']! as int,
+    result: r['result']! as String,
+  );
+
+  final int id;
+  final int taskId;
+
+  /// 手机上的原绝对路径。
+  final String src;
+  final String shareId;
+  final String shareName;
+  final String serverId;
+
+  /// 片库内落地路径。
+  final String remotePath;
+  final int size;
+  final String sha256;
+  final int deletedAt;
+
+  /// `pending`（已写日志、删除结果未知）/ `ok` / `failed` / `cancelled`（写日志后条件变化，未删）。
+  final String result;
+}
+
+/// 全局熔断（`sync_meta`）。
+class GlobalBreaker {
+  const GlobalBreaker(this.reason, this.at);
+  final String reason;
+  final int at;
 }
 
 /// 各状态计数。
@@ -147,12 +248,14 @@ class SyncCounts {
     this.done = 0,
     this.problems = 0,
     this.observing = 0,
+    this.waitingDelete = 0,
+    this.deleted = 0,
   });
 
   /// 待传：pending + uploading。
   final int waiting;
 
-  /// 已传：uploaded + 正常 kept。
+  /// 已传：uploaded + 正常 kept + 等待删除 + 已删除。
   final int done;
 
   /// 错误：error + 异常 kept。
@@ -160,9 +263,13 @@ class SyncCounts {
 
   /// 等待文件稳定。
   final int observing;
+
+  /// 删除模式：等待删除 / 已删除。
+  final int waitingDelete;
+  final int deleted;
 }
 
-/// 同步本地库（08 §9.3，sqflite）。删除模式用的 `delete_log` 本期只建表不使用。
+/// 同步本地库（08 §9.3，sqflite）。
 ///
 /// 前台（Activity 引擎）与后台（WorkManager 拉起的 FlutterEngine）在同一进程内打开同一文件：
 /// sqflite Android 端按路径共用一个原生连接（`SqflitePlugin` 的静态表），各引擎只是各自的
@@ -173,8 +280,9 @@ class SyncDb {
 
   final Database db;
 
-  /// 1：P2 初始；2：租约 `sync_leases`、元数据 `sync_meta`（P3）。
-  static const _version = 2;
+  /// 1：P2 初始；2：租约 `sync_leases`、元数据 `sync_meta`（P3）；
+  /// 3：删除模式（P4）`sync_files.del_eligible / no_delete`、`delete_log.share_name`、`sync_verify`。
+  static const _version = 3;
 
   static Future<SyncDb>? _shared;
 
@@ -196,13 +304,18 @@ class SyncDb {
         version: _version,
         rollbackActiveTransactionOnOpen: background ? false : null,
         onCreate: (db, _) async {
-          for (final s in [..._schema, ..._schemaV2]) {
+          for (final s in [..._schema, ..._schemaV2, ..._schemaV3]) {
             await db.execute(s);
           }
         },
         onUpgrade: (db, from, _) async {
           if (from < 2) {
             for (final s in _schemaV2) {
+              await db.execute(s);
+            }
+          }
+          if (from < 3) {
+            for (final s in _schemaV3) {
               await db.execute(s);
             }
           }
@@ -220,6 +333,20 @@ class SyncDb {
       expires_at INTEGER NOT NULL DEFAULT 0
     )''',
     'CREATE TABLE sync_meta(k TEXT PRIMARY KEY, v TEXT)',
+  ];
+
+  static const _schemaV3 = [
+    // 默认 0：P2/P3 已有记录（保留模式已上传的 kept）一律不可删（08 §9.4）
+    'ALTER TABLE sync_files ADD COLUMN del_eligible INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sync_files ADD COLUMN no_delete INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE delete_log ADD COLUMN share_name TEXT',
+    // 最近的 verify 结果（熔断失败率，08 §9.6），每任务保留最近 50 条
+    '''CREATE TABLE sync_verify(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      at INTEGER NOT NULL
+    )''',
   ];
 
   static const _schema = [
@@ -292,13 +419,16 @@ class SyncDb {
     required String folderName,
     required int now,
     bool wifiOnly = true,
+    String mode = 'keep',
+    int graceDays = 7,
   }) => db.insert('sync_tasks', {
     'server_id': serverId,
     'share_id': shareId,
     'share_name': shareName,
     'folder': folder,
     'folder_name': folderName,
-    'mode': 'keep',
+    'mode': mode == 'delete' ? 'delete' : 'keep',
+    'grace_days': graceDays,
     'wifi_only': wifiOnly ? 1 : 0,
     'created_at': now,
   });
@@ -321,9 +451,201 @@ class SyncDb {
     {'paused': paused ? 1 : 0, 'pause_reason': paused ? reason : null},
   );
 
+  /// 改处理方式（08 §9.4）。改为保留：先改任务，再把所有尚未删除的 uploaded / waiting_delete
+  /// 转为 kept 并清除可删标记（之后不再删除）。改为删除：只对之后上传的文件生效（已有记录不动）；
+  /// 宽限天数变化时等待删除的文件按新天数重算到期时间。
+  Future<void> setMode(int id, String mode, {required int graceDays}) async {
+    final del = mode == 'delete';
+    await updateTask(id, {
+      'mode': del ? 'delete' : 'keep',
+      'grace_days': graceDays,
+    });
+    if (!del) {
+      await db.rawUpdate(
+        "UPDATE sync_files SET state = 'kept', reason = NULL, verified_at = NULL, "
+        "delete_after = NULL WHERE task_id = ? AND state IN ('uploaded', 'waiting_delete')",
+        [id],
+      );
+      await db.rawUpdate(
+        'UPDATE sync_files SET del_eligible = 0 WHERE task_id = ?',
+        [id],
+      );
+    } else {
+      await db.rawUpdate(
+        'UPDATE sync_files SET delete_after = verified_at + ? '
+        "WHERE task_id = ? AND state = 'waiting_delete' AND verified_at IS NOT NULL",
+        [graceDays * Duration.millisecondsPerDay, id],
+      );
+    }
+  }
+
+  // ---- 熔断（08 §9.6）----
+
+  /// 任务熔断；已在熔断中返回 false（不覆盖最早的原因）。
+  Future<bool> tripBreaker(int id, String reason, int now) async =>
+      await db.rawUpdate(
+        'UPDATE sync_tasks SET breaker = 1, breaker_reason = ?, breaker_at = ? '
+        'WHERE id = ? AND breaker = 0',
+        [reason, now, id],
+      ) ==
+      1;
+
+  /// 用户“恢复删除”。
+  Future<void> resumeDeletes(int id) => updateTask(id, {
+    'breaker': 0,
+    'breaker_reason': null,
+    'breaker_at': null,
+  });
+
+  /// 熔断影响的文件（等待删除中的），恢复前展示。
+  Future<List<SyncFile>> affectedByBreaker(int taskId) async => [
+    for (final r in await db.query(
+      'sync_files',
+      where: 'task_id = ? AND state = ?',
+      whereArgs: [taskId, SyncState.waitingDelete],
+      orderBy: 'rel',
+    ))
+      SyncFile.fromRow(r),
+  ];
+
+  static const _globalReason = 'breaker_global';
+  static const _globalAt = 'breaker_global_at';
+
+  Future<GlobalBreaker?> globalBreaker() async {
+    final reason = await meta(_globalReason);
+    if (reason == null || reason.isEmpty) return null;
+    return GlobalBreaker(
+      reason,
+      int.tryParse(await meta(_globalAt) ?? '') ?? 0,
+    );
+  }
+
+  /// 全局熔断（全部任务停止删除）；已在熔断中返回 false。
+  Future<bool> tripGlobalBreaker(String reason, int now) async {
+    if (await globalBreaker() != null) return false;
+    await setMeta(_globalAt, '$now');
+    await setMeta(_globalReason, reason);
+    return true;
+  }
+
+  Future<void> resumeGlobalBreaker() => setMeta(_globalReason, null);
+
+  /// 记一次 verify 结果，返回最近 50 次中非 ok（offline、error 及请求失败除外）的次数。
+  Future<int> recordVerify(int taskId, String status, int now) async {
+    await db.insert('sync_verify', {
+      'task_id': taskId,
+      'status': status,
+      'at': now,
+    });
+    await db.rawDelete(
+      'DELETE FROM sync_verify WHERE task_id = ? AND id NOT IN '
+      '(SELECT id FROM sync_verify WHERE task_id = ? ORDER BY id DESC LIMIT 50)',
+      [taskId, taskId],
+    );
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS n FROM sync_verify WHERE task_id = ? '
+      "AND status IN ('mismatch', 'missing', 'unknown')",
+      [taskId],
+    );
+    return rows.first['n'] as int? ?? 0;
+  }
+
+  // ---- 删除日志（08 §9.9）----
+
+  /// 删除前先写（R11）；失败抛出，调用方不得删除。
+  Future<int> insertDeleteLog({
+    required SyncTask task,
+    required String src,
+    required String remotePath,
+    required int size,
+    required String sha256,
+    required int now,
+  }) => db.insert('delete_log', {
+    'task_id': task.id,
+    'src': src,
+    'share_id': task.shareId,
+    'share_name': task.shareName,
+    'server_id': task.serverId,
+    'remote_path': remotePath,
+    'size': size,
+    'sha256': sha256,
+    'deleted_at': now,
+    'result': 'pending',
+  });
+
+  Future<void> finishDeleteLog(int id, String result) => db.update(
+    'delete_log',
+    {'result': result},
+    where: 'id = ?',
+    whereArgs: [id],
+  );
+
+  /// 删除日志（新的在前）；[taskId] 为 null 时全部。
+  Future<List<DeleteLogEntry>> deleteLogs([int? taskId]) async => [
+    for (final r in await db.query(
+      'delete_log',
+      where: taskId == null ? null : 'task_id = ?',
+      whereArgs: taskId == null ? null : [taskId],
+      orderBy: 'id DESC',
+    ))
+      DeleteLogEntry.fromRow(r),
+  ];
+
+  /// 删除模式下按状态取文件（[dueBy] 非空时只取 `delete_after <= dueBy` 的）。
+  Future<List<SyncFile>> filesIn(
+    int taskId,
+    String state, {
+    int? dueBy,
+  }) async => [
+    for (final r in await db.query(
+      'sync_files',
+      where:
+          'task_id = ? AND state = ?${dueBy == null ? '' : ' AND delete_after <= ?'}',
+      whereArgs: [taskId, state, ?dueBy],
+      orderBy: 'mtime, rel',
+    ))
+      SyncFile.fromRow(r),
+  ];
+
+  /// 取回后的文件：记为正常保留且永不删除（本地内容即电脑上的内容）。
+  Future<void> markRestored(
+    int taskId,
+    String rel, {
+    required int size,
+    required int mtime,
+    required String sha256,
+  }) async {
+    final values = <String, Object?>{
+      'state': SyncState.kept,
+      'size': size,
+      'mtime': mtime,
+      'sha256': sha256,
+      'seen_size': size,
+      'seen_mtime': mtime,
+      'upload_id': null,
+      'upload_offset': 0,
+      'item_id': null,
+      'remote_path': null,
+      'remote_sha256': null,
+      'verified_at': null,
+      'delete_after': null,
+      'reason': null,
+      'del_eligible': 0,
+      'no_delete': 1,
+    };
+    final n = await db.update(
+      'sync_files',
+      values,
+      where: 'task_id = ? AND rel = ?',
+      whereArgs: [taskId, rel],
+    );
+    if (n == 0) await insertFile(taskId, rel, values);
+  }
+
   /// 移除任务：只删本地记录，不碰手机与电脑上的任何文件。
   Future<void> removeTask(int id) => db.transaction((tx) async {
     await tx.delete('sync_files', where: 'task_id = ?', whereArgs: [id]);
+    await tx.rawDelete('DELETE FROM sync_verify WHERE task_id = ?', [id]);
     await tx.delete('sync_tasks', where: 'id = ?', whereArgs: [id]);
   });
 
@@ -364,7 +686,7 @@ class SyncDb {
     whereArgs: [taskId, rel],
   );
 
-  /// 手机上已不存在的文件：删除本地记录（P2 没有 deleted 状态需要保留）。
+  /// 手机上已不存在的文件：删除本地记录（`deleted` 记录由扫描保留，08 §9.8）。
   Future<void> removeFile(int taskId, String rel) => db.delete(
     'sync_files',
     where: 'task_id = ? AND rel = ?',
@@ -403,20 +725,14 @@ class SyncDb {
     whereArgs: [taskId, SyncState.error, now],
   );
 
-  /// 用户“重试 / 重新上传”：error 或 kept 回到 pending（不会进入任何删除流程）。
-  Future<void> requeue(int taskId, String rel) => db.update(
-    'sync_files',
-    {
-      'state': SyncState.pending,
-      'errors': 0,
-      'last_error': null,
-      'next_retry_at': null,
-      'reason': null,
-      'upload_id': null,
-      'upload_offset': 0,
-    },
-    where: 'task_id = ? AND rel = ? AND sha256 IS NOT NULL AND state IN (?, ?)',
-    whereArgs: [taskId, rel, SyncState.error, SyncState.kept],
+  /// 用户“重试 / 重新上传”：error 或 kept 回到 pending。kept 的文件重新上传后永不删除
+  /// （08 §9.4 “不会自动重回删除”）。
+  Future<void> requeue(int taskId, String rel) => db.rawUpdate(
+    "UPDATE sync_files SET no_delete = CASE WHEN state = 'kept' THEN 1 ELSE no_delete END, "
+    "state = 'pending', errors = 0, last_error = NULL, next_retry_at = NULL, "
+    'reason = NULL, upload_id = NULL, upload_offset = 0 '
+    'WHERE task_id = ? AND rel = ? AND sha256 IS NOT NULL AND state IN (?, ?)',
+    [taskId, rel, SyncState.error, SyncState.kept],
   );
 
   Future<SyncCounts> counts(int taskId) async {
@@ -426,6 +742,7 @@ class SyncDb {
       [taskId],
     );
     var waiting = 0, done = 0, problems = 0, observing = 0;
+    var waitingDelete = 0, deleted = 0;
     for (final r in rows) {
       final n = r['n']! as int;
       final bad = (r['bad'] as int? ?? 0) != 0;
@@ -440,6 +757,12 @@ class SyncDb {
           problems += n;
         case SyncState.observing:
           observing += n;
+        case SyncState.waitingDelete:
+          waitingDelete += n;
+          done += n;
+        case SyncState.deleted:
+          deleted += n;
+          done += n;
       }
     }
     return SyncCounts(
@@ -447,6 +770,8 @@ class SyncDb {
       done: done,
       problems: problems,
       observing: observing,
+      waitingDelete: waitingDelete,
+      deleted: deleted,
     );
   }
 

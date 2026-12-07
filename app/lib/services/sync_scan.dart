@@ -178,6 +178,12 @@ class SyncScanner {
         observing++;
         continue;
       }
+      if (row.state == SyncState.deleted) {
+        // 删除后原路径又出现同名文件：按新文件处理（08 §9.4）
+        await db.updateFile(task.id, f.rel, _observe(f, now));
+        observing++;
+        continue;
+      }
       if (row.state != SyncState.observing) {
         if (row.size == f.size && row.mtime == f.mtime) continue; // 增量：不重算
         // 内容已变：重新观察，稳定后作为新内容重新上传（旧落地文件不动）
@@ -213,8 +219,9 @@ class SyncScanner {
     }
     final cancelledNow = cancelled?.call() ?? false;
     if (!cancelledNow) {
-      // 手机上已不存在：删本地记录（列目录失败的子目录除外）
-      for (final rel in rows.keys) {
+      // 手机上已不存在：删本地记录（列目录失败的子目录除外；已删除的记录保留）
+      for (final MapEntry(key: rel, value: row) in rows.entries) {
+        if (row.state == SyncState.deleted) continue;
         if (failed.any((d) => rel.startsWith('$d/'))) continue;
         await db.removeFile(task.id, rel);
         removed++;
@@ -226,7 +233,7 @@ class SyncScanner {
     return ScanStats(observing: observing, queued: queued, removed: removed);
   }
 
-  /// 回到 observing：清空哈希、会话与回执。
+  /// 回到 observing：清空哈希、会话、回执与删除标记（新内容；之后按上传时的模式重新判断）。
   static Map<String, Object?> _observe(LocalFile f, int now) => {
     'state': SyncState.observing,
     'seen_size': f.size,
@@ -240,6 +247,10 @@ class SyncScanner {
     'item_id': null,
     'remote_path': null,
     'remote_sha256': null,
+    'verified_at': null,
+    'delete_after': null,
+    'del_eligible': 0,
+    'no_delete': 0,
     'errors': 0,
     'last_error': null,
     'next_retry_at': null,

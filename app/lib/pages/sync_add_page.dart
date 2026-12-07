@@ -11,9 +11,102 @@ import '../services/sync_db.dart';
 import '../services/sync_scan.dart';
 import '../theme.dart';
 
+/// 删除模式可选的宽限天数（08 §9.1，默认 7）。
+const graceChoices = [0, 1, 3, 7, 14, 30];
+
+String graceText(int days) => days == 0 ? '确认后立即删除' : '确认后过 $days 天删除';
+
+/// 选择“确认后删除”时的二次确认（08 §9.1）：哪些文件会被删、删除前做哪些确认、可以取回。
+Future<bool> confirmDeleteMode(BuildContext context, int graceDays) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('上传后删除手机上的文件？'),
+        content: SingleChildScrollView(
+          child: Text(
+            '之后上传的文件，确认电脑上已完整保存后，'
+            '${graceDays == 0 ? '立即' : '过 $graceDays 天'}删除手机上的这个文件。'
+            '之前已经上传的文件不受影响，仍然保留。\n\n'
+            '每个文件删除前都会当场确认：手机上的文件与上传时完全一致（重新计算校验值）；'
+            '电脑从硬盘重新读取它保存的那一份并校验一致。电脑连不上、文件在电脑上被移走或改动、'
+            '手机上的文件被改动时，都不会删除。只删除文件，不删除文件夹。\n\n'
+            '删除的文件都有记录，可在任务的“删除记录”里从电脑取回。',
+            style: const TextStyle(height: 1.5),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认后删除'),
+          ),
+        ],
+      ),
+    ) ==
+    true;
+
+/// 处理方式选择（新建任务与任务详情共用）：保留 / 确认后删除 + 宽限天数。
+class SyncModePicker extends StatelessWidget {
+  const SyncModePicker({
+    super.key,
+    required this.mode,
+    required this.graceDays,
+    required this.onMode,
+    required this.onGrace,
+  });
+
+  final String mode;
+  final int graceDays;
+  final ValueChanged<String> onMode;
+  final ValueChanged<int> onGrace;
+
+  @override
+  Widget build(BuildContext context) {
+    const faint = TextStyle(color: NightColors.ash, height: 1.5);
+    return RadioGroup<String>(
+      groupValue: mode,
+      onChanged: (v) {
+        if (v != null && v != mode) onMode(v);
+      },
+      child: Column(
+        children: [
+          const RadioListTile<String>(
+            value: 'keep',
+            title: Text('保留手机上的文件'),
+            subtitle: Text('上传后不删除', style: faint),
+          ),
+          const RadioListTile<String>(
+            value: 'delete',
+            title: Text('确认后删除手机上的文件'),
+            subtitle: Text('确认电脑上已完整保存后删除，可从电脑取回', style: faint),
+          ),
+          if (mode == 'delete')
+            ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(72, 0, 16, 0),
+              title: const Text('删除时间'),
+              trailing: DropdownButton<int>(
+                value: graceChoices.contains(graceDays) ? graceDays : null,
+                items: [
+                  for (final d in graceChoices)
+                    DropdownMenuItem(value: d, child: Text(graceText(d))),
+                ],
+                onChanged: (d) {
+                  if (d != null) onGrace(d);
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 新建同步任务（08 §9.1）：选片库（`perms.upload` 为真且在线；`/api/shares` 不含加密片库）
-/// → 选手机文件夹 → 文件夹名（客户端路径第一段，设备目录由电脑决定）→ 处理方式（本期仅保留）。
-/// 创建成功 pop(true)。
+/// → 选手机文件夹 → 文件夹名（客户端路径第一段，设备目录由电脑决定）→ 处理方式（保留 / 确认后删除 +
+/// 宽限天数）→ 仅 Wi-Fi。创建成功 pop(true)。
 class SyncAddPage extends StatefulWidget {
   const SyncAddPage({
     super.key,
@@ -37,6 +130,8 @@ class _SyncAddPageState extends State<SyncAddPage> {
   String? _folder;
   final _name = TextEditingController();
   bool _wifiOnly = true;
+  String _mode = 'keep';
+  int _grace = 7;
   bool _saving = false;
 
   @override
@@ -105,6 +200,8 @@ class _SyncAddPageState extends State<SyncAddPage> {
       folderName: name,
       now: DateTime.now().millisecondsSinceEpoch,
       wifiOnly: _wifiOnly,
+      mode: _mode,
+      graceDays: _grace,
     );
     if (mounted) Navigator.of(context).pop(true);
   }
@@ -165,15 +262,16 @@ class _SyncAddPageState extends State<SyncAddPage> {
               ),
             ),
           const Divider(),
-          const ListTile(
-            title: Text('手机上的文件'),
-            subtitle: Text('保留（上传后不删除）', style: faint),
-            trailing: Icon(Icons.check, color: NightColors.moss),
-          ),
-          const ListTile(
-            enabled: false,
-            title: Text('确认后删除'),
-            subtitle: Text('以后的版本提供', style: faint),
+          SyncModePicker(
+            mode: _mode,
+            graceDays: _grace,
+            onMode: (m) async {
+              if (m == 'delete' && !await confirmDeleteMode(context, _grace)) {
+                return;
+              }
+              if (mounted) setState(() => _mode = m);
+            },
+            onGrace: (d) => setState(() => _grace = d),
           ),
           SwitchListTile(
             title: const Text('仅 Wi-Fi'),

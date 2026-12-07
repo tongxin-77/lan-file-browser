@@ -693,7 +693,7 @@ void main() {
     });
   });
 
-  test('sync 相关代码不含任何删除手机文件的调用（R1、P2–P3 范围）', () {
+  test('删除手机文件只在 sync_delete.dart 的 deleteSyncedFile 中出现一次（R1、R8、P4）', () {
     final sources = [
       'lib/services/sync_db.dart',
       'lib/services/sync_scan.dart',
@@ -705,19 +705,59 @@ void main() {
       'lib/services/sync_foreground.dart',
       'lib/pages/sync_page.dart',
       'lib/pages/sync_add_page.dart',
+      'lib/pages/sync_log_page.dart',
     ];
     // 允许：sqflite 删除本地记录（表名 sync_files / sync_tasks）
     final banned = RegExp(
       r"\.(delete|deleteSync)\((?!\s*'sync_(files|tasks)')|\.rename(Sync)?\(|"
-      r'FileMode\.write|truncate\(',
+      r'FileMode\.(write|append)|truncate\(|openWrite\(|writeAs(Bytes|String)',
     );
     expect(banned.hasMatch('File(p).delete();'), isTrue);
     expect(banned.hasMatch('f.deleteSync()'), isTrue);
+    expect(banned.hasMatch('f.openWrite()'), isTrue);
     expect(banned.hasMatch("db.delete(\n 'sync_files')"), isFalse);
     for (final s in sources) {
       final text = File(s).readAsStringSync();
       expect(banned.hasMatch(text), isFalse, reason: s);
     }
+
+    // 唯一的删除点：sync_delete.dart 中 deleteSyncedFile 函数体内恰好一次，且无其他写操作
+    final del = File('lib/services/sync_delete.dart').readAsStringSync();
+    final calls = RegExp(r'\.(delete|deleteSync)\(').allMatches(del).toList();
+    expect(calls, hasLength(1));
+    final start = del.indexOf('Future<DeleteOutcome> deleteSyncedFile(');
+    expect(start, greaterThan(0));
+    final end = del.indexOf('\n  }\n', start);
+    expect(calls.single.start, inInclusiveRange(start, end));
+    expect(
+      RegExp(
+        r'\.rename(Sync)?\(|FileMode\.|truncate\(|openWrite\(|writeAs(Bytes|String)|'
+        r'\.create(Sync)?\(|\.deleteSync\(|recursive',
+      ).hasMatch(del),
+      isFalse,
+    );
+
+    // 取回（sync_restore.dart）：只写自己以独占方式新建的临时文件 / 占位文件，改名只有临时文件 → 占位
+    final rs = File('lib/services/sync_restore.dart').readAsStringSync();
+    for (final m in RegExp(r'(\w+)\.(delete|deleteSync)\(').allMatches(rs)) {
+      expect(m[1], anyOf('tmp', 'slot'), reason: m[0]);
+      expect(m[2], 'delete');
+    }
+    final renames = RegExp(r'(\w+)\.rename(Sync)?\(').allMatches(rs).toList();
+    expect(renames.map((m) => m[0]), ['tmp.rename(']);
+    final writes = RegExp(r'(\w+)\.openWrite\(').allMatches(rs).toList();
+    expect(writes.map((m) => m[0]), ['tmp.openWrite(']);
+    expect(
+      RegExp(r'writeAs(Bytes|String)|truncate\(|FileMode\.').hasMatch(rs),
+      isFalse,
+    );
+    for (final m in RegExp(r'\.create\(([^)]*)\)').allMatches(rs)) {
+      expect(
+        m[1],
+        anyOf(contains('exclusive: true'), contains('recursive: true')),
+      );
+    }
+
     // P3 原生侧（后台 Worker、平台通道、Application）：不得有任何文件删除 / 改名 / 写入
     const kotlin = 'android/app/src/main/kotlin/com/lanfilebrowser/lfb_app';
     final ktBanned = RegExp(

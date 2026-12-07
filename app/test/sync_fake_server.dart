@@ -17,6 +17,12 @@ class FakeSyncServer {
 
   /// 返回非 null 时替代正常处理（注入错误）；抛出 [http.ClientException] 模拟断网。
   http.Response? Function(http.Request req)? intercept;
+
+  /// verify 时注入某条的状态（返回 null 走正常比对）。
+  String? Function(int itemId)? verifyStatus;
+
+  /// 每次 verify 的结果与当时“磁盘”上的字节（属性测试用）。
+  final verifies = <({int itemId, String status, List<int>? disk})>[];
   var _next = 0;
 
   late final client = MockClient((req) async {
@@ -92,6 +98,34 @@ class FakeSyncServer {
         return json({'offset': s.received.length});
       }
     }
+    if (req.method == 'POST' && p == '/api/sync/verify') {
+      final j = jsonDecode(req.body) as Map<String, dynamic>;
+      final out = <Map<String, Object?>>[];
+      for (final e in j['items'] as List) {
+        final it = (e as Map).cast<String, dynamic>();
+        final id = it['itemId'] as int;
+        final status = verifyStatus?.call(id) ?? _verifyOne(it);
+        final item = items.where((i) => i.itemId == id).firstOrNull;
+        verifies.add((
+          itemId: id,
+          status: status,
+          disk: item?.disk == null ? null : List.of(item!.disk!),
+        ));
+        out.add({
+          'itemId': id,
+          'status': status,
+          'verifiedAt': '2026-12-07T10:00:00+08:00',
+        });
+      }
+      return json({'items': out});
+    }
+    if (req.method == 'GET' && p == '/api/download') {
+      final path = req.url.queryParameters['path'];
+      final item = items.where((i) => i.path == path).firstOrNull;
+      final disk = item?.disk;
+      if (disk == null) return error(404, 'NOT_FOUND');
+      return http.Response.bytes(disk, 200);
+    }
     if (req.method == 'GET' && p == '/api/sync/manifest') {
       final q = req.url.queryParameters;
       final after = int.parse(q['after'] ?? '0');
@@ -115,6 +149,19 @@ class FakeSyncServer {
       });
     }
     return error(404, 'NOT_FOUND');
+  }
+
+  /// 08 §6.5：无记录 unknown → 请求与记录不同 mismatch → 文件不在 missing → 全量比对。
+  String _verifyOne(Map<String, dynamic> it) {
+    final item = items.where((i) => i.itemId == it['itemId']).firstOrNull;
+    if (item == null) return 'unknown';
+    if (it['size'] != item.size || it['sha256'] != item.sha256) {
+      return 'mismatch';
+    }
+    final disk = item.disk;
+    if (disk == null) return 'missing';
+    if (disk.length != item.size) return 'mismatch';
+    return sha256.convert(disk).toString() == item.sha256 ? 'ok' : 'mismatch';
   }
 
   static http.Response json(Object body, [int status = 200]) =>
@@ -155,12 +202,17 @@ class FakeItem {
     required this.path,
     required this.bytes,
     required this.sha256,
-  });
+  }) : disk = List.of(bytes);
   final int itemId;
   final String src;
   final String path;
+
+  /// 记录（落地时）的内容。
   final List<int> bytes;
   final String sha256;
+
+  /// 电脑磁盘上当前的内容；null = 已被移走 / 删除。
+  List<int>? disk;
 
   int get size => bytes.length;
 

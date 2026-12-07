@@ -511,6 +511,59 @@ class LfbClient {
     return SyncReceipt.fromJson(r.cast<String, dynamic>());
   }
 
+  /// `POST /api/sync/verify`（08 §6.5）：服务端从磁盘全量重读计算 sha256，与记录及请求的
+  /// [size] / [sha256] 三方比较。返回各条 `(itemId, status)`；服务端不回传哈希，`ok` 即表示
+  /// 电脑磁盘上的内容与本次请求的大小、哈希一致。
+  Future<List<({int itemId, String status})>> syncVerify(
+    String share,
+    List<({int itemId, int size, String sha256})> items,
+  ) async {
+    final res = await _send(
+      'POST',
+      '/api/sync/verify',
+      body: {
+        'share': share,
+        'items': [
+          for (final i in items)
+            {'itemId': i.itemId, 'size': i.size, 'sha256': i.sha256},
+        ],
+      },
+      timeout: const Duration(minutes: 10), // 服务端全量 sha256，大文件较慢
+    );
+    final list = _json(res)['items'];
+    if (list is! List) {
+      throw ApiException(res.statusCode, 'BAD_RESPONSE', '服务器返回了无法识别的数据');
+    }
+    return [
+      for (final e in list)
+        if (e is Map && e['itemId'] is num && e['status'] is String)
+          (itemId: (e['itemId'] as num).toInt(), status: e['status'] as String),
+    ];
+  }
+
+  /// `GET /api/download` 的流式响应（取回大文件用，不整文件读入内存）；状态码 ≥ 400 抛 [ApiException]。
+  Future<http.StreamedResponse> openDownload(String share, String path) async {
+    final req = http.Request(
+      'GET',
+      _uri('/api/download', {'share': share, 'path': path}),
+    );
+    if (token != null) req.headers['Authorization'] = 'Bearer $token';
+    final http.StreamedResponse res;
+    try {
+      res = await _http.send(req).timeout(timeout);
+    } on TimeoutException {
+      throw const NetworkException('连接超时，请确认电脑已开机且在同一网络');
+    } on SocketException {
+      throw const NetworkException();
+    } on http.ClientException {
+      throw const NetworkException();
+    }
+    if (res.statusCode >= 400) {
+      throw parseError(await http.Response.fromStream(res));
+    }
+    return res;
+  }
+
   /// `GET /api/sync/manifest`：本设备在该片库的同步记录（按 itemId 升序分页）。
   Future<({List<SyncManifestItem> items, int? next})> syncManifest(
     String share, {

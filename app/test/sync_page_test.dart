@@ -96,4 +96,26 @@ void main() {
     expect(find.text('属于另一台电脑，连接那台电脑后才能同步'), findsOneWidget);
     expect(find.text('添加同步文件夹'), findsOneWidget);
   });
+
+  testWidgets('删除模式任务卡片：等待删除 / 已删除计数与熔断原因；全局熔断提示', (tester) async {
+    await tester.runAsync(() async {
+      final id = await db.addTask(
+        serverId: 'srv',
+        shareId: 'k3',
+        shareName: '照片',
+        folder: '/storage/emulated/0/DCIM/Camera',
+        folderName: 'Camera',
+        now: 0,
+        mode: 'delete',
+        graceDays: 7,
+      );
+      await db.tripBreaker(id, '电脑上的文件与手机上的不一致：a.jpg', 0);
+      await db.tripGlobalBreaker('手机时间比上次运行时倒退了', 0);
+    });
+    await pump(tester, access: true);
+    expect(find.text('待传 0 · 已传 0 · 错误 0\n等待删除 0 · 已删除 0'), findsOneWidget);
+    expect(find.text('已暂停删除：电脑上的文件与手机上的不一致：a.jpg'), findsOneWidget);
+    expect(find.textContaining('已暂停删除所有手机文件'), findsOneWidget);
+    expect(find.text('恢复删除'), findsOneWidget);
+  });
 }

@@ -4,6 +4,8 @@ import 'dart:math';
 import '../api/api_exception.dart';
 import '../api/lfb_client.dart';
 import 'sync_db.dart';
+import 'sync_delete.dart';
+import 'sync_lease.dart';
 import 'sync_scan.dart';
 
 /// 一次运行的结束方式。
@@ -27,6 +29,7 @@ class SyncRunResult {
     this.message,
     this.scan = const ScanStats(),
     this.uploaded = 0,
+    this.deleted = 0,
   });
 
   final SyncStop stop;
@@ -35,6 +38,9 @@ class SyncRunResult {
   final String? message;
   final ScanStats scan;
   final int uploaded;
+
+  /// 本次删除的手机文件数（删除模式，P4）。
+  final int deleted;
 }
 
 /// 刷新索引的对账结果（08 §9.8 第 4 步）。
@@ -76,11 +82,11 @@ class _Halt extends _Outcome {
   final String message;
 }
 
-/// 前台同步引擎（08 §9.2、§9.4，P2 仅保留模式）：扫描 → 按 (mtime, 路径) 正序逐个上传
-/// （init 秒传 / 续传 → PUT 分块 → commit 回执）→ 保留。
+/// 同步引擎（08 §9.2、§9.4）：扫描 → 按 (mtime, 路径) 正序逐个上传
+/// （init 秒传 / 续传 → PUT 分块 → commit 回执）→ 保留模式记为 kept；删除模式记为 uploaded，
+/// 上传之后由 [deleter] 的删除阶段处理（须持有租约，P4）。
 ///
-/// 状态只会在 observing / pending / uploading / uploaded / kept / error 之间转换；
-/// 本引擎不含任何删除手机文件的代码（R1、R8）。
+/// 本文件不含任何删除手机文件的代码（R1、R8）；唯一的删除点在 `sync_delete.dart`。
 class SyncEngine {
   SyncEngine({
     required this.db,
@@ -90,18 +96,36 @@ class SyncEngine {
     Duration stableFor = const Duration(seconds: 60),
     this.chunkSize = 8 << 20,
     this.maxErrors = 5,
+    Future<bool> Function()? hasAccess,
+    this.onBreaker,
+    void Function(String path)? onDeleted,
+    Future<void> Function(File file)? unlinkForTest,
   }) : clock = clock ?? DateTime.now,
        scanner = SyncScanner(
          db,
          clock: clock ?? DateTime.now,
          hasher: hasher,
          stableFor: stableFor,
+       ),
+       deleter = SyncDeleter(
+         db: db,
+         client: client,
+         clock: clock ?? DateTime.now,
+         hasher: hasher ?? sha256OfFile,
+         hasAccess: hasAccess,
+         onBreaker: onBreaker,
+         onDeleted: onDeleted,
+         unlinkForTest: unlinkForTest,
        );
 
   final SyncDb db;
   final LfbClient client;
   final DateTime Function() clock;
   final SyncScanner scanner;
+
+  /// 删除模式（P4）：首次确认、到期删除。
+  final SyncDeleter deleter;
+  final BreakerNotice? onBreaker;
 
   /// 每次 PUT 的块大小（08 §6.2 建议 8–32 MiB）。
   final int chunkSize;
@@ -119,8 +143,10 @@ class SyncEngine {
 
   /// 扫描一遍并上传所有已就绪的文件；[shouldStop] 为真时在块之间安全停止（会话保留可续传）。
   /// [afterScan] 在扫描后、上传前调用（后台据此决定是否升级为前台服务）。
+  /// 持有 [lease]（该任务的租约）时，上传之后执行删除阶段；没有租约不删除。
   Future<SyncRunResult> run(
     SyncTask task, {
+    LeaseHolder? lease,
     bool Function()? shouldStop,
     SyncProgress? onProgress,
     Future<void> Function(ScanStats scan)? afterScan,
@@ -164,8 +190,12 @@ class SyncEngine {
           );
       }
     }
+    var deleted = 0;
+    if (lease != null && !stopped()) {
+      deleted = await deleter.runPhase(task, lease, stopped);
+    }
     if (!stopped()) await db.updateTask(task.id, {'last_sync_at': _now});
-    return SyncRunResult(scan: scan, uploaded: uploaded);
+    return SyncRunResult(scan: scan, uploaded: uploaded, deleted: deleted);
   }
 
   Future<_Outcome> _upload(
@@ -292,8 +322,9 @@ class SyncEngine {
     }
   }
 
-  /// 收到回执（08 §9.4 uploading → uploaded）：大小或 sha256 与本地不一致 → error；
-  /// 保留模式下 uploaded 立即转为 kept（终态）。
+  /// 收到回执（08 §9.4 uploading → uploaded）：大小或 sha256 与本地不一致 → error 并熔断；
+  /// 保留模式下 uploaded 立即转为 kept（终态）。删除模式按**此刻**数据库中的任务模式判断
+  /// （运行中被改为保留的不纳入删除），标记为可删（`del_eligible`），除非该文件永不删除。
   Future<_Outcome> _landed(SyncTask task, SyncFile f, SyncReceipt r) async {
     if (r.size != f.size || r.sha256 != f.sha256) {
       await db.updateFile(task.id, f.rel, {
@@ -303,10 +334,14 @@ class SyncEngine {
         'last_error': '电脑回执与本地文件不一致',
         'next_retry_at': _now + errorRetry.inMilliseconds,
       });
+      await _trip(task, '电脑回执与手机上的文件不一致：${f.rel}');
       return const _Next();
     }
+    final eligible =
+        (await db.task(task.id))?.deleteMode == true && !f.noDelete;
     await db.updateFile(task.id, f.rel, {
-      'state': task.mode == 'keep' ? SyncState.kept : SyncState.uploaded,
+      'state': eligible ? SyncState.uploaded : SyncState.kept,
+      'del_eligible': eligible ? 1 : 0,
       'item_id': r.itemId,
       'remote_path': r.path,
       'remote_sha256': r.sha256,
@@ -382,6 +417,7 @@ class SyncEngine {
       case (403, _):
         return pause('电脑已关闭上传权限');
       case (507, _):
+        await _trip(task, '电脑硬盘空间不足');
         return pause('电脑硬盘空间不足');
       case (503, _):
         await back();
@@ -395,6 +431,9 @@ class SyncEngine {
         });
         return const _Next();
       case (422, _) || (400, _):
+        if (e.code == 'CHECKSUM_MISMATCH' && f.errors + 1 >= 2) {
+          await _trip(task, '上传校验连续不一致：${f.rel}');
+        }
         await db.updateFile(task.id, f.rel, {
           'state': SyncState.error,
           'upload_id': null,
@@ -410,6 +449,12 @@ class SyncEngine {
       default: // 5xx、409 反复不一致、无法识别的响应：退避重试
         await _retryLater(task, f, e.message);
         return const _Next();
+    }
+  }
+
+  Future<void> _trip(SyncTask task, String reason) async {
+    if (await db.tripBreaker(task.id, reason, _now)) {
+      onBreaker?.call(task, reason);
     }
   }
 
@@ -460,6 +505,7 @@ class SyncEngine {
       bySha.putIfAbsent(m.sha256, () => m);
     }
     var consistent = 0, found = 0, anomalies = 0;
+    final deleteMode = (await db.task(task.id))?.deleteMode == true;
     for (final f in (await db.files(task.id)).values) {
       final sha = f.sha256;
       if (sha == null) continue;
@@ -468,8 +514,10 @@ class SyncEngine {
           final same = bySrc['${task.folder}/${f.rel}'];
           final m = same != null && same.sha256 == sha ? same : bySha[sha];
           if (m == null || m.size != f.size) continue;
+          final eligible = deleteMode && !f.noDelete;
           await db.updateFile(task.id, f.rel, {
-            'state': task.mode == 'keep' ? SyncState.kept : SyncState.uploaded,
+            'state': eligible ? SyncState.uploaded : SyncState.kept,
+            'del_eligible': eligible ? 1 : 0,
             'item_id': m.itemId,
             'remote_path': m.path,
             'remote_sha256': m.sha256,
@@ -481,7 +529,8 @@ class SyncEngine {
             'reason': null,
           });
           found++;
-        case SyncState.uploaded || SyncState.kept when f.itemId != null:
+        case SyncState.uploaded || SyncState.kept || SyncState.waitingDelete
+            when f.itemId != null:
           if (f.reason != null) continue;
           final m = byId[f.itemId];
           if (m != null && m.sha256 == sha && m.size == f.size) {
@@ -492,6 +541,10 @@ class SyncEngine {
               'reason': '电脑上没有对应的同步记录',
             });
             anomalies++;
+            // 正在删除流程中的文件对不上账：停止该任务的删除（08 §9.6）
+            if (f.state != SyncState.kept) {
+              await _trip(task, '刷新索引时电脑上的同步记录对不上：${f.rel}');
+            }
           }
       }
     }

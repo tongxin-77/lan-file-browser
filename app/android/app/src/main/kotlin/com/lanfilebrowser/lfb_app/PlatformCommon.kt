@@ -1,14 +1,19 @@
 package com.lanfilebrowser.lfb_app
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -56,6 +61,21 @@ object PlatformCommon {
             "notificationsAllowed" -> result.success(
                 NotificationManagerCompat.from(ctx).areNotificationsEnabled()
             )
+            // 删除模式（docs/08-sync.md 9.5、9.6、9.9）：删除 / 取回后通知媒体库；熔断通知
+            "scanMedia" -> {
+                (call.arguments as? String)?.let {
+                    MediaScannerConnection.scanFile(ctx, arrayOf(it), null, null)
+                }
+                result.success(null)
+            }
+            "notifySyncAlert" -> {
+                notifySyncAlert(
+                    ctx,
+                    call.argument<String>("title") ?: "",
+                    call.argument<String>("text") ?: "",
+                )
+                result.success(null)
+            }
             "isIgnoringBatteryOptimizations" -> result.success(
                 ctx.getSystemService(PowerManager::class.java)
                     ?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
@@ -63,6 +83,37 @@ object PlatformCommon {
             else -> return false
         }
         return true
+    }
+
+    private const val ALERT_CHANNEL = "lfb_sync_alert"
+    private const val ALERT_ID = 2002
+
+    /** 熔断等需要用户处理的提醒（默认重要性，与进度通知的低重要性渠道分开）。 */
+    private fun notifySyncAlert(ctx: Context, title: String, text: String) {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            nm.getNotificationChannel(ALERT_CHANNEL) == null
+        ) {
+            nm.createNotificationChannel(
+                NotificationChannel(ALERT_CHANNEL, "同步提醒", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+        val open = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.let {
+            PendingIntent.getActivity(ctx, 2, it, PendingIntent.FLAG_IMMUTABLE)
+        }
+        val n = NotificationCompat.Builder(ctx, ALERT_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        try {
+            nm.notify(ALERT_ID, n)
+        } catch (ignored: SecurityException) {
+            // 未授予通知权限：任务页仍醒目显示熔断原因
+        }
     }
 
     private fun acquireMulticastLock(ctx: Context) {

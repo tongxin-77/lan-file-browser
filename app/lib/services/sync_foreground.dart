@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import '../api/lfb_client.dart';
 import '../models/server.dart';
 import 'platform.dart';
+import 'sync_background.dart';
 import 'sync_controller.dart';
 import 'sync_db.dart';
 import 'sync_engine.dart';
@@ -40,7 +41,13 @@ class SyncForeground {
     _serverId = server.serverId;
     _ctl = SyncController(
       db: db,
-      engine: SyncEngine(db: db, client: client),
+      engine: SyncEngine(
+        db: db,
+        client: client,
+        hasAccess: PlatformService.hasAllFilesAccess,
+        onBreaker: notifySyncBreaker,
+        onDeleted: PlatformService.scanMedia,
+      ),
       network: PlatformService.networkState,
       playback: playbackActive,
     );

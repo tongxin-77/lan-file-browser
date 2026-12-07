@@ -69,17 +69,18 @@ sequenceDiagram
 | ---- | ---- | ---- |
 | R1 | **单向、不传播删除**：电脑上删除/移走落地文件不删除手机文件；手机上删除文件不删除电脑文件；同步接口**没有任何删除或覆盖能力** | 服务端同步路由中不存在删除/覆盖已有文件的代码路径；手机删除文件后服务端记录与文件不变 |
 | R2 | **commit 成功条件**（全部满足才返回回执，任一步失败返回错误并删除临时文件）：① 临时文件 `.lfb-upload-<随机>` 已写完；② `fsync`；③ 重新**全量**读取临时文件计算 sha256，与客户端声明一致；④ 大小与声明一致；⑤ 不覆盖地原子改名到最终名（重名加 ` (1)`…；同名且同 sha256 视为已存在，不再落地第二份）；⑥ 写入 `sync_items` 成功 | 每一步注入失败，均无回执、无落地文件、无临时文件残留、无 `sync_items` 行 |
-| R3 | **删除前确认（每文件、每次删除前都做，不可跳过、不可缓存）**：手机调用 `/api/sync/verify`；服务端按 `sync_items` 找到落地文件，在磁盘上**重新全量读取**计算 sha256，与记录的 sha256、手机本地 sha256 三者一致且大小一致才返回 `ok`；文件被移走 / 改名 / 修改 / 片库离线 / 无记录 → 非 `ok`，手机不删并提示 | 服务端不得用缓存或 mtime 短路；App 端删除函数的唯一入口要求传入本次 verify 的 `ok` 结果，且该结果时间戳晚于本次删除流程开始 |
-| R4 | **删除前本地复核**：删除当刻本地文件的 size、mtime 与计算 sha256 时一致，否则不删，回到 `pending` 重新上传 | 在 verify 与 delete 之间修改本地文件 → 不删除、状态 `pending` |
+| R3 | **删除前确认（每文件、每次删除前都做，不可跳过、不可缓存）**：手机调用 `/api/sync/verify`；服务端按 `sync_items` 找到落地文件，在磁盘上**重新全量读取**计算 sha256，与记录的 sha256、手机本地 sha256 三者一致且大小一致才返回 `ok`；文件被移走 / 改名 / 修改 / 片库离线 / 无记录 → 非 `ok`，手机不删并提示。请求中的 `sha256` / `size` 用的是 R4 **当场重算**的本地值；响应不回传哈希，`ok` 即表示电脑磁盘上的内容与之一致 | 服务端不得用缓存或 mtime 短路；App 唯一的删除函数（`sync_delete.dart` 的 `deleteSyncedFile`）在函数内部当场调用 verify（单条请求、结果 `itemId` 须与请求一致），不接受调用方传入的结果，也不缓存 |
+| R4 | **删除前本地复核**：删除当刻本地文件的 size、mtime 与计算 sha256 时一致，**并对本地文件重新全量计算 sha256，必须等于上传时的 sha256**（防同大小、同 mtime 但内容被改）；重算后再比一次 size、mtime；verify 之后再比一次。size / mtime 不一致 → 不删，回到 `observing`（重新观察、重算哈希后作为新内容重新上传）；size / mtime 一致但哈希不同 → 不删、该任务熔断、回到 `observing` 且该文件永不删除（`no_delete`） | 在 verify 前 / 后修改本地文件 → 不删除、状态 `observing`；同大小同 mtime 改内容 → 不删除、熔断、不发 verify |
 | R5 | **稳定性门槛**：文件最后修改超过 N 秒（默认 60 秒）且两次扫描（间隔 ≥ N 秒）大小、mtime 都不变才入队（防正在录制 / 下载） | 正在增长的文件不入队 |
 | R6 | **服务端只新增不覆盖**：已存在的文件永不被替换、截断或改名 | 同名不同内容 → 落地为 `name (1).ext`，原文件字节不变 |
 | R7 | **宽限期**：确认后等待宽限期满；删除当刻**仍要再做一次** R3 与 R4 | 宽限期内电脑文件被删 → 到期时 verify 失败 → 不删 |
 | R8 | **只往“保留”方向退**：任何异常（网络、超时、5xx、解析失败、状态未知、App 被杀）都不得使文件进入删除；状态机中只有 `waiting_delete → deleted` 一条删除边，且只在 R3、R4 当场通过时走 | 状态机属性测试：随机注入错误，`deleted` 只出现在 R3+R4 都通过的路径上 |
 | R9 | **熔断**：出现哈希不一致、verify 失败率异常、磁盘空间不足、对账数量对不上等 → 该任务（或全局）停止删除，只上传，发通知，需用户手动恢复（9.6） | 触发条件各一个用例，触发后不再有删除调用 |
 | R10 | **空间预检**：服务端接收前（init、每次 PUT）检查片库所在卷剩余空间，需预留余量，不足返回 `507 INSUFFICIENT_STORAGE` | 剩余空间不足时 init 失败、不建临时文件 |
-| R11 | **删除日志**：每次删除前先写本地删除日志（原路径、片库、落地路径、sha256、时间），写日志失败则不删 | 日志写入失败 → 不删除 |
+| R11 | **删除日志**：每次删除前先写本地删除日志（原路径、片库、落地路径、大小、sha256、时间），写日志失败则不删 | 日志写入失败 → 不删除 |
 | R12 | **电脑侧删除仍走回收站**：落地文件就是片库内的普通文件，经 `/api/delete` 删除时照常移入回收站（03 §4.10） | 沿用 03 现有测试 |
-| R13 | **删除失败不补救**：手机删除用 `java.io.File.delete()`；返回失败只记录（状态 `kept`，原因“删除失败”），不重试删除，也不做重命名、移动、截断等任何其他操作 | 模拟 `delete()` 返回 false → 文件原样、状态 `kept` |
+| R13 | **删除失败不补救**：手机删除用 Dart `File(path).delete()`（单个文件 `unlink`，不递归，从不删除目录，空目录也保留）；抛错或删除后文件仍在 → 只记录（状态 `kept`，原因“删除失败”，`no_delete`，日志 `failed`），不重试删除，也不做重命名、移动、截断等任何其他操作 | 模拟删除抛错 / 删除后文件仍在 → 文件原样、状态 `kept`，之后不再尝试 |
+| R14 | **删除只在一处**：全 App 只有 `lib/services/sync_delete.dart` 的 `deleteSyncedFile` 中有一次删除调用；其他同步相关 Dart / Kotlin 文件禁止删除、改名、截断、写文件；取回（9.9）的写文件集中在 `sync_restore.dart`，只写自己以独占方式新建的文件 | `test/sync_test.dart` 静态检查 |
 
 ## 5. 片库与权限
 
@@ -350,7 +351,7 @@ flowchart TD
 | 全部文件访问 | Android 11+：`Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` 跳转系统设置手动开启，回到 App 用 `Environment.isExternalStorageManager()` 判定；Android 10 及以下：`READ/WRITE_EXTERNAL_STORAGE`（`requestLegacyExternalStorage`）。未授予时功能不可用，显示说明与“去开启”按钮 |
 | 可选文件夹 | `/storage/emulated/0` 下及 SD 卡（`/storage/XXXX-XXXX`）；`Android/data`、`Android/obb` 即使有全部文件访问也不可读，不可选。P2 实现：App 内简单选择器（`dart:io` 列目录，根目录由原生 `storageRoots` 给出：外部存储根 + `getExternalFilesDirs` 推出的 SD 卡根），不显示以 `.` 开头的文件夹，存储根本身不可选 |
 | 通知 | Android 13+ 申请 `POST_NOTIFICATIONS`；拒绝时同步照常，但前台服务通知与熔断通知不可见，任务页顶部提示 |
-| 新建任务 | 选电脑（已保存的电脑）→ 选片库（5.1）→ 选手机文件夹 → `<文件夹名>`（可改；设备目录由电脑决定，5.2）→ 处理方式（保留 / 确认后删除 + 宽限天数）→ 网络（仅 Wi-Fi，默认开）。选“确认后删除”时二次确认文案：“确认电脑上已完整保存后，过 N 天删除手机上的文件。电脑上的文件被移走或改动时不会删除。” |
+| 新建任务 | 选电脑（已保存的电脑）→ 选片库（5.1）→ 选手机文件夹 → `<文件夹名>`（可改；设备目录由电脑决定，5.2）→ 处理方式（保留 / 确认后删除 + 宽限天数，可选 0、1、3、7、14、30 天，默认 7）→ 网络（仅 Wi-Fi，默认开）。选“确认后删除”时二次确认（新建任务与任务详情相同，`confirmDeleteMode`）：说明只对之后上传的文件生效、确认电脑上已完整保存后过 N 天（0 = 立即）删除；每个文件删除前当场重算手机文件校验值、电脑从硬盘重读校验；电脑连不上 / 文件在电脑上被移走或改动 / 手机文件被改动都不删；只删文件不删文件夹；可在“删除记录”里从电脑取回 |
 
 ### 9.2 扫描与入队
 
@@ -394,12 +395,16 @@ flowchart TD
 | `upload_id` / `upload_offset` | 进行中的会话（列名不用 `offset`：SQL 关键字） |
 | `item_id` / `remote_path` / `remote_sha256` | 回执 |
 | `verified_at` / `delete_after` | 首次 verify `ok` 时间 / 宽限到期时间 |
+| `del_eligible` | 回执写入时（`uploading → uploaded`，或对账恢复为 `uploaded`）数据库中的任务为删除模式且该文件未标记 `no_delete` → 1。**只有它为 1 的文件才可能被删**；默认 0，所以 P2 / P3 已上传的 `kept` 记录、v2 升级上来的记录一律不可删 |
+| `no_delete` | 永不删除：用户“重新上传”的 `kept` 文件、取回的文件、删除前重算哈希不一致、删除失败。本地文件 size / mtime 变化（新内容，扫描回到 `observing`）时清零 |
 | `errors` / `last_error` / `next_retry_at` | 错误次数、原因、退避重试时间 |
 | `reason` | 进入 `kept` 的原因（可读文字） |
 
-`delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`（`ok` / `failed`）。只增不改，不自动清理。
+`delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`share_name`（v3）、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`。删除前先插入 `result = pending`，删除后改为 `ok` / `failed`；写日志后条件变化（如刚被改为保留）未删 → `cancelled`（界面不显示）；上次在删除与改写结果之间被杀 → 下次删除阶段开始时按原路径是否还在补记 `ok` / `cancelled`。只增不删，不自动清理；移除任务时保留。
 
-库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 2：v1 为 P2 的三张表，P2 已建 `delete_log` 表但不使用；v2（P3）增加租约表 `sync_leases` 与键值表 `sync_meta`（最近一次后台运行），由 `onUpgrade` 补建）。移除任务只删本地 `sync_tasks` / `sync_files` 记录，不碰任何文件。
+`sync_verify`（v3）：`task_id`、`status`、`at`，每任务只留最近 50 条，用于熔断失败率（9.6）。
+
+库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 3：v1 为 P2 的三张表，P2 已建 `delete_log` 表但不使用；v2（P3）增加租约表 `sync_leases` 与键值表 `sync_meta`（最近一次后台运行；P4 起另存全局熔断 `breaker_global` / `breaker_global_at` 与手机时间高水位 `clock_high`）；v3（P4）给 `sync_files` 加 `del_eligible` / `no_delete`（默认 0）、给 `delete_log` 加 `share_name`、新建 `sync_verify`，均由 `onUpgrade` 补建）。移除任务只删本地 `sync_tasks` / `sync_files` / `sync_verify` 记录，不碰任何文件。
 
 ### 9.4 状态机
 
@@ -413,14 +418,15 @@ stateDiagram-v2
     uploading --> kept: 400 BAD_NAME(电脑不支持的文件名)
     uploading --> error: 422 / 400 BAD_PATH / 连续失败 ≥ 5 次
     error --> pending: 退避到期或用户“重试”
-    uploaded --> kept: 保留模式(终态)
-    uploaded --> verified: 删除模式, verify ok
-    uploaded --> kept: verify 非 ok
-    verified --> waiting_delete: 记 delete_after = verified_at + 宽限
-    waiting_delete --> deleted: 到期, 未熔断, R4 + R3 当场通过, 写日志, File.delete 成功
-    waiting_delete --> kept: verify 非 ok / delete() 失败 / 模式改为保留
-    waiting_delete --> pending: R4 本地文件已变化
-    waiting_delete --> waiting_delete: 网络不通 / offline / error / 熔断中(不删, 等待)
+    uploaded --> kept: 保留模式 / 不可删(终态)
+    uploaded --> waiting_delete: 删除模式, 首次 verify ok, 记 delete_after = verified_at + 宽限
+    uploaded --> kept: 首次 verify 非 ok / 模式改为保留
+    uploaded --> observing: 本地 size/mtime 已变化
+    waiting_delete --> deleted: 到期, 未熔断, R4(含重算 sha256) + R3 当场通过, 写日志, 删除成功且文件已不在
+    waiting_delete --> kept: verify 非 ok / 删除失败 / 模式改为保留 / 路径不安全
+    waiting_delete --> observing: R4 本地文件已变化(重算哈希不一致另熔断 + no_delete)
+    waiting_delete --> waiting_delete: 网络不通 / offline / error / 熔断中 / 未到期(不删, 等待)
+    deleted --> observing: 原路径又出现文件(按新文件)
     kept --> pending: 本地文件变化 / 用户“重新上传”
 ```
 
@@ -430,41 +436,51 @@ stateDiagram-v2
 | → `pending` | 文件通过跳过规则与稳定性门槛，sha256 已算 |
 | `pending → uploading` | 任务未暂停、网络条件满足、电脑可达且 serverId 一致 |
 | `uploading → uploaded` | 收到 commit 回执或 init `exists`，回执 `size`、`sha256` 与本地记录一致（不一致 → `error` 并熔断） |
-| `uploaded → kept` | 保留模式：直接终态；删除模式：verify 非 `ok` |
-| `uploaded → verified` | 删除模式且 verify `ok` |
-| `verified → waiting_delete` | 立即；`delete_after = verified_at + grace_days`（宽限 0 天则立即到期） |
-| `waiting_delete → deleted` | 唯一的删除边：到期 ∧ 任务与全局均未熔断 ∧ R4 通过 ∧ 本次 verify `ok` ∧ 删除日志写入成功 ∧ `File.delete()` 返回 true（之后 `MediaScannerConnection.scanFile` 通知相册） |
+| `uploaded → kept` | 保留模式（回执写入时直接记 `kept`，不经过 `uploaded`）；删除模式：首次 verify 非 `ok`，或不满足可删条件（`del_eligible = 0` / `no_delete`） |
+| `uploaded → waiting_delete` | 删除模式且首次 verify `ok`（`verified` 不单独持久化，P4 实现直接写 `waiting_delete`）；`delete_after = verified_at + grace_days`（宽限 0 天则立即到期，同一次运行中接着做删除前确认） |
+| `waiting_delete → deleted` | 唯一的删除边，只在 `deleteSyncedFile` 中：9.5 全部检查当场通过 ∧ 删除日志写入成功 ∧ 删除调用成功且删除后路径已不存在（之后 `MediaScannerConnection.scanFile` 通知相册） |
 | → `kept` | 任何不确定或异常；`kept` 永不自动进入删除流程 |
 | `kept → pending` | 本地文件 size/mtime 变化，或用户在列表中“重新上传”（不会自动重回删除） |
 
-- 原则（R8）：除 `waiting_delete → deleted` 外，所有边都不删除文件；异常只能把文件推向 `kept` / `pending` / 原地等待。
-- P2 实现（仅保留模式，`lib/services/sync_engine.dart`）：状态只在 `observing / pending / uploading / uploaded / kept / error` 之间转换，没有 `verified / waiting_delete / deleted`，代码中没有任何删除手机文件的调用（测试静态检查）。回执写入后保留模式直接记为 `kept`（`reason` 为空 = 正常已传；非空 = 异常保留，如“电脑不支持的文件名”“电脑上没有对应的同步记录”），使 P4 由保留改为删除时不会把之前的文件纳入删除。
+- 原则（R8）：除 `waiting_delete → deleted` 外，所有边都不删除文件；异常只能把文件推向 `kept` / `observing` / `pending` / 原地等待。
+- P2 实现（仅保留模式，`lib/services/sync_engine.dart`）：回执写入后保留模式直接记为 `kept`（`reason` 为空 = 正常已传；非空 = 异常保留，如“电脑不支持的文件名”“电脑上没有对应的同步记录”），P4 起其 `del_eligible = 0`，由保留改为删除时不会纳入删除。
+- P4 实现（`lib/services/sync_delete.dart`）：删除阶段在上传之后执行，**必须持有该任务的租约**（`SyncEngine.run(lease:)`，前台 `SyncController` 与后台 `BackgroundSync` 都传入自己的租约；不传则不删）；先对 `uploaded` 做首次 verify，再对到期的 `waiting_delete` 逐个调用 `deleteSyncedFile`，文件之间检查停止信号 / 租约丢失，可安全停止；某文件得到“暂时无法确认”（网络、`offline`、`error`）即结束本次删除阶段。回执写入时按**数据库中此刻**的任务模式判断是否可删（运行中改为保留的文件不会被纳入）。扫描保留 `deleted` 记录（不当作“已从手机消失”删掉）。
 - P2 错误处理：网络错误 → `pending`（保留 `upload_id` 以便续传）+ 退避 2、4、8… 秒（≤ 5 分钟）并调用 `LfbClient.reconnect`，重连失败则本次停止；5xx / 无法识别的响应 / 409 连续 3 次以上 → 同样退避；连续 5 次 → `error`（30 分钟后自动回到 `pending`）；`400 BAD_NAME` → `kept`；`422` / 其他 `400` → `error`（清会话）；会话 `404`（HEAD / PUT / commit）→ 清会话重新 init 一次（命中秒传或会话复用），init `404` / `403` / `507` → 任务暂停（需用户点“继续”）；`503` / `429` → 本次停止，文件 `pending`；`401` → 全部停止。
 - App 被杀、重启：`uploading` 先 `GET /api/sync/upload/{id}` 续传；查询失败回到 `pending`（重新 init，有秒传与会话复用兜底）。
-- 模式切换：删除 → 保留：所有 `verified` / `waiting_delete` 立即改 `kept`。保留 → 删除：只对此后上传的文件生效，之前已是 `kept` 的文件不纳入删除（已定）。
+- 模式切换（`SyncDb.setMode`）：删除 → 保留：先改任务模式，再把所有 `uploaded` / `waiting_delete` 改 `kept`（`reason` 为空）并清除全部 `del_eligible`；删除函数在写日志前后都会重读任务模式，改为保留后不会再删。保留 → 删除：只对此后上传的文件生效，之前已是 `kept` 的文件不纳入删除（已定）。删除模式下改宽限天数：等待中的文件按 `verified_at + 新天数` 重算到期时间。
 - `deleted` 的文件若之后在原路径又出现同名文件 → 按新文件处理。
 
 ### 9.5 删除流程（每个文件）
 
-1. 检查：任务模式为 `delete`、任务与全局未熔断、`now ≥ delete_after`。
-2. 本地复核（R4）：`File.length()`、`lastModified()` 与 `sync_files.size/mtime` 一致；否则 → `pending`。
-3. 调 `/api/sync/verify`（R3），本文件结果 `ok`；否则按 6.5 表处理。
-4. 再次本地复核（缩短 verify 期间被修改的窗口）。
-5. 写 `delete_log`（`result` 暂记 `ok` 前先插入，失败则不删，R11）。
-6. `java.io.File(src).delete()`：true → `deleted`；false → `kept`（原因“删除失败”），日志 `result = failed`，不做任何其他操作（R13）。
+全部在 `SyncDeleter.deleteSyncedFile(taskId, rel, lease)` 中按顺序执行，函数入口自行检查、不依赖调用方；任一步不通过都不删：
+
+1. **租约**：`lease` 属于该任务，且在数据库中续期成功（已被接管即停止）。
+2. **任务**：重读任务 —— 删除模式、未暂停、任务未熔断、全局未熔断、当前连接的电脑 `serverId` 与任务一致、手机时间未倒退（9.6）。
+3. **记录**：重读 `sync_files` —— `waiting_delete`、`del_eligible = 1`、`no_delete = 0`、size / mtime / sha256 / itemId 齐全、回执 sha256 = 本地 sha256、已有首次确认时间、`now ≥ delete_after`。
+4. **权限**：全部文件访问权限仍有效（`hasAllFilesAccess`；未提供时视为无权限）。
+5. **路径**：`rel` 无空段 / `.` / `..` / 反斜杠；`<任务文件夹>/<rel>` 不跟随链接判定为普通文件（目录、链接都不删）；`resolveSymbolicLinks` 规范化后必须逐字等于“规范化的任务文件夹 + `/` + rel”（路径上任何一段是链接都不等）。不满足 → `kept`（“手机上的路径不是同步文件夹内的普通文件”）；文件已不在 → 不处理（扫描时清理记录）。
+6. **本地复核（R4）**：size、mtime 一致 → 全量重算 sha256 = 上传时 sha256 → 再比一次 size、mtime。
+7. **当场 verify（R3）**：单条请求（本地重算的 sha256 与 size），结果须为该 `itemId` 的 `ok`；否则按 6.5 表处理（并计入熔断失败率）。
+8. **复核**：verify 可能很久 —— 再次续期租约、重读任务与记录（含 sha256 / size / mtime / itemId 未变）、权限、路径、本地 size / mtime。
+9. **写删除日志**（`result = pending`，R11），失败不删；写完再重读一次任务与记录（期间被改为保留 / 熔断 → 日志记 `cancelled`，不删）。
+10. **删除**：只删这一个普通文件（`File.delete()`，不递归）；删除后不跟随链接确认路径已不存在。成功 → 日志 `ok`、`deleted`、通知媒体库；失败（抛错或文件仍在）→ 日志 `failed`、`kept`（“删除失败”，`no_delete`），不做其他任何文件操作（R13）。
+
+已知窗口：第 8、9 步的复核与真正删除之间仍有极短的时间差（同一进程内连续调用，毫秒级），无法做到原子；其间被外部替换的文件会被删除。
 
 ### 9.6 熔断
 
-| 触发 | 范围 |
-| ---- | ---- |
-| verify 返回 `mismatch`；回执 sha256 与本地不一致；`422 CHECKSUM_MISMATCH` 连续 2 次 | 该任务 |
-| 最近 50 次 verify 中非 `ok`（`offline`、`error` 除外）超过 5 次 | 该任务 |
-| `507 INSUFFICIENT_STORAGE` | 该任务（上传也暂停，空间恢复后上传自动继续，删除仍需手动恢复） |
-| 对账（9.8）：本地 `uploaded/verified/waiting_delete` 的文件在 manifest 中找不到，或 manifest 中 sha256 不同 | 该任务 |
-| 连接的电脑 serverId 与任务不符；token 被吊销（401） | 全局 |
-| 手机时间相比上次运行倒退超过 1 小时（宽限期计时不可信） | 全局 |
+| 触发 | 范围 | P4 实现 |
+| ---- | ---- | ---- |
+| verify（首次或删除前）返回 `mismatch`；回执 sha256 / size 与本地不一致；同一文件 `422 CHECKSUM_MISMATCH` 第 2 次 | 该任务 | 已实现 |
+| 删除前重算本地 sha256 与上传时不一致（size、mtime 未变） | 该任务 | 已实现（R4） |
+| 最近 50 次 verify 中 `mismatch` / `missing` / `unknown` 超过 5 次（`offline`、`error`、请求失败不计） | 该任务 | 已实现（`sync_verify`，阈值 `SyncDeleter.maxVerifyFailures = 5`） |
+| `507 INSUFFICIENT_STORAGE` | 该任务（上传也暂停，删除仍需手动恢复） | 已实现（上传仍按 P2 暂停，需点“继续”） |
+| 对账（9.8）：本地 `uploaded` / `waiting_delete` 的文件在 manifest 中找不到，或 manifest 中 sha256 / size 不同 | 该任务 | 已实现（这些文件改 `kept`） |
+| verify 返回 `401`（token 被吊销） | 全局 | 已实现 |
+| 手机时间相比记录的最高时间（`sync_meta.clock_high`）倒退超过 1 小时 | 全局 | 已实现（`SyncDeleter.clockBackLimit`） |
+| 连接的电脑 serverId 与任务不符 | — | 不熔断：同步与删除都直接不做（`run` 开头与删除函数第 2 步都拒绝）；`reconnect` 校验 serverId，地址上换了电脑视为连不上 |
 
-熔断后：停止删除（`waiting_delete` 原地等待），上传照常；发通知“已暂停删除手机文件：<原因>”；任务页显示原因与“恢复删除”按钮（恢复前展示受影响文件列表）。熔断不会自动解除。
+熔断后：停止删除（`waiting_delete` 原地等待；首次 verify 照常进行，便于发现更多异常），上传照常；发通知“已暂停删除手机文件”+“<文件夹>：<原因>”（原生渠道 `lfb_sync_alert`，默认重要性；未授予通知权限时只在界面显示）；同步页任务卡醒目显示“已暂停删除：<原因>”，全局熔断在页面顶部；任务详情“恢复删除”前展示等待删除的文件列表（最多 20 个）。熔断只记最早的原因，不会自动解除；恢复后到期文件仍逐个走 9.5 全部检查。
 
 ### 9.7 调度
 
@@ -499,8 +515,8 @@ stateDiagram-v2
 
 ### 9.9 删除日志与取回
 
-- 任务页“删除记录”：按时间列出 `delete_log`（原路径、落地路径、大小、时间），可导出为 CSV 到手机 `Download/`。
-- 单条“从电脑取回”：用 `/api/download?share=&path=<remote_path>` 下载回原路径（原路径已有文件时加 ` (1)`），需片库 `download` 权限，否则只显示“文件在电脑的 <片库>/<落地路径>”。落地文件已不在时提示“电脑上已没有这个文件”（可能已被移入回收站）。
+- 任务详情“删除记录”（`lib/pages/sync_log_page.dart`）：按时间列出 `delete_log`（结果、时间、大小、手机原路径、电脑上的 `<片库>/<落地路径>`）。导出 CSV **未做**（P4 未实现，需要时另加）。
+- 单条“从电脑取回”（`lib/services/sync_restore.dart` 的 `restoreFromPc`）：需当前连接的是该电脑；`/api/download?share=&path=<remote_path>` 流式下载到原目录下以独占方式新建的隐藏临时文件 `.lfb-restore-<随机>`（扫描跳过）→ 校验大小与 sha256 与日志一致 → 以独占方式新建原文件名的空占位（原名已存在就依次试 ` (1)`、` (2)`…，**绝不覆盖已有文件**）→ 确认占位仍为空后把临时文件改名到占位上。任何一步失败只清理本函数自己建的临时文件与仍为空的占位。原目录已不存在时重新建目录。成功后若在任务文件夹内，记为 `kept` 且 `no_delete`（不会再上传后被删），并通知媒体库。`403` → “没有从这个片库下载的权限。文件在电脑上的 <片库>/<落地路径>”；`404` → “电脑上已没有这个文件（可能已被移入回收站）”。
 
 ### 9.10 依赖与权限
 
@@ -509,7 +525,7 @@ stateDiagram-v2
 | `androidx.work:work-runtime:2.11.2`（原生，`app/build.gradle.kts`） | 周期后台任务、`setForeground` 升级为 dataSync 前台服务 | **已选型（P3）**：原生 Kotlin `CoroutineWorker` + 后台 `FlutterEngine` + MethodChannel。未用 `workmanager` 插件：其前台服务配置是任务一开始就升级、整段常驻通知，不能“有待传文件才升级”、不能按文件数 / 字节更新通知与自定义“停止”，降级与 Android 15 超时行为不透明。未用 `flutter_foreground_task`：它是独立前台服务，同样受 Android 12+ 后台启动限制，且要另配周期调度，和 WorkManager 两套生命周期难以互斥。WorkManager 2.10+ 已处理 Android 15 `onTimeout`（2.11.2 字节码核对：停止原因 -128） |
 | 前台服务 | `dataSync` 前台服务与进度通知 | 用 WorkManager 自带的 `SystemForegroundService`（Manifest merge 声明类型），不另写 Service |
 | `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` / `sync_leases` / `sync_meta` | 已加为直接依赖 `^2.4.6`（原为 flutter_cache_manager 的传递依赖）；测试用 dev 依赖 `sqflite_common_ffi`。前台与后台引擎在同一进程共用同一原生连接（9.7 单实例），互斥靠租约 |
-| 通知 | 进度通知（P3）、熔断通知（P4） | 原生 `NotificationCompat`（渠道 `lfb_sync`，低重要性）；未引入 `flutter_local_notifications`（P4 熔断通知时再定） |
+| 通知 | 进度通知（P3）、熔断通知（P4） | 原生 `NotificationCompat`：进度渠道 `lfb_sync`（低重要性）；熔断渠道 `lfb_sync_alert`（默认重要性，`PlatformCommon.notifySyncAlert`，前台与后台引擎共用）。未引入 `flutter_local_notifications`。删除 / 取回后 `MediaScannerConnection.scanFile`（`PlatformCommon.scanMedia`） |
 | `MANAGE_EXTERNAL_STORAGE` | 全部文件访问 | 自装 APK，不受商店政策约束 |
 | `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="29"`） | Android 10 及以下 | 已声明（P2）；`MANAGE_EXTERNAL_STORAGE` 同。原生方法 `hasAllFilesAccess` / `requestAllFilesAccess` / `storageRoots` 在 `MainActivity` 的 `com.lanfilebrowser/platform` 通道 |
 | `POST_NOTIFICATIONS` | Android 13+ 通知 | 运行时申请 |
@@ -580,6 +596,8 @@ stateDiagram-v2
 | A13 | 模式由删除改为保留 → `waiting_delete` 全部 `kept` |
 | A14 | serverId 不符 / 401 → 全局熔断 |
 
+App 测试位置：A2、A8–A12 在 `test/sync_test.dart`；P3 在 `test/sync_p3_test.dart`；A1、A3–A7、A12（删除模式对账）–A14 及删除前检查 1–10、取回在 `test/sync_p4_test.dart`（A14 中 serverId 不符按 9.6 为“不删、不熔断”）；R14 静态检查在 `test/sync_test.dart`。
+
 ### 11.3 手工验证（真机 + 真电脑）
 
 - 上传中断网、关 Wi-Fi、切换 Wi-Fi、杀 App 进程、重启手机、重启电脑 / 服务端 → 续传成功，无重复落地，无残留临时文件（24 小时后）。
@@ -598,7 +616,7 @@ stateDiagram-v2
 | P1 | 服务端：迁移 500–502、6.1–6.6 接口、7.1–7.6、新错误码、管理页同步来源与空间（第 10 节） | 11.1 全部通过。**进度**：接口、迁移、错误码、清理与 11.1 测试已完成（`internal/syncup`、`internal/api/sync_handlers.go`）；第 10 节管理页（`GET /api/admin/shares/{id}/sync` 与页面区块）未做 |
 | P2 | App 前台手动同步，**仅保留模式**：权限引导、任务管理、扫描与跳过规则、哈希、上传与续传、状态机（无删除边）、刷新索引 | 11.2 中 A2、A8–A12。**进度**：已实现（`lib/services/sync_*.dart`、`lib/pages/sync_page.dart`、`sync_add_page.dart`，入口：首页设置 →“同步到电脑”），测试 `test/sync_test.dart`（假服务端 `test/sync_fake_server.dart`）；未上真机（07 §1） |
 | P3 | 后台调度：WorkManager、前台服务、`bindProcessToWifi` 迁移、单实例、电池优化引导、前台近实时（定时扫描，未用 FileObserver，见 9.7） | 11.3 后台各项。**进度**：已实现（`lib/services/sync_background.dart`、`sync_foreground.dart`、`sync_lease.dart`、`sync_policy.dart`，原生 `SyncWorker.kt`、`PlatformCommon.kt`、`LfbApplication.kt`），测试 `test/sync_p3_test.dart`（租约并发 / 过期接管 / 释放、仅 Wi-Fi、播放暂停恢复、后台入口安全退出、模拟系统停止后续传）；原生部分只编译通过，未上真机（07 §1） |
-| P4 | 删除模式（**最后上线**）：verify、宽限期、熔断、删除日志与取回 | 11.2 全部；11.3 删除各项；先在开发者自己的手机上用宽限期 7 天跑满两周 |
+| P4 | 删除模式（**最后上线**）：verify、宽限期、熔断、删除日志与取回 | 11.2 全部；11.3 删除各项；先在开发者自己的手机上用宽限期 7 天跑满两周。**进度**：已实现（`lib/services/sync_delete.dart`、`sync_restore.dart`、`lib/pages/sync_log_page.dart`，`sync.db` v3），测试 `test/sync_p4_test.dart`（A1 属性测试、A3–A7、A12–A14、路径 / 链接 / 目录、权限、租约、日志失败、取回不覆盖与校验）与 `test/sync_test.dart` 静态检查（R14）；未上真机（07 §1）；CSV 导出、单独的“立即执行到期删除”按钮未做（“立即同步”会顺带执行到期删除） |
 
 ## 13. 需同步更新
 

@@ -10,8 +10,12 @@ import '../services/sync_engine.dart';
 import '../services/sync_policy.dart';
 import '../theme.dart';
 import 'sync_add_page.dart';
+import 'sync_log_page.dart';
 
-/// 设置 →“同步到电脑”（08 §9.1，P2 前台同步 + P3 后台调度，仅保留模式）。
+/// 熔断等需要用户处理的提示色（与主题的 error 色一致）。
+const _alert = Color(0xFFD98A7A);
+
+/// 设置 →“同步到电脑”（08 §9.1：P2 前台同步、P3 后台调度、P4 确认后删除）。
 class SyncPage extends StatefulWidget {
   const SyncPage({
     super.key,
@@ -51,6 +55,7 @@ class _SyncPageState extends State<SyncPage> {
   String? _lastBackground;
   List<SyncTask> _tasks = const [];
   Map<int, SyncCounts> _counts = const {};
+  GlobalBreaker? _global;
   late final AppLifecycleListener _life;
 
   @override
@@ -72,7 +77,13 @@ class _SyncPageState extends State<SyncPage> {
         shared ??
         SyncController(
           db: db,
-          engine: SyncEngine(db: db, client: widget.client),
+          engine: SyncEngine(
+            db: db,
+            client: widget.client,
+            hasAccess: PlatformService.hasAllFilesAccess,
+            onBreaker: notifySyncBreaker,
+            onDeleted: PlatformService.scanMedia,
+          ),
           network: PlatformService.networkState,
           playback: playbackActive,
         );
@@ -119,11 +130,13 @@ class _SyncPageState extends State<SyncPage> {
     final tasks = await db.tasks();
     final counts = {for (final t in tasks) t.id: await db.counts(t.id)};
     final last = await _backgroundText(db);
+    final global = await db.globalBreaker();
     if (!mounted) return;
     setState(() {
       _tasks = tasks;
       _counts = counts;
       _lastBackground = last;
+      _global = global;
     });
   }
 
@@ -208,6 +221,7 @@ class _SyncPageState extends State<SyncPage> {
           db: _db!,
           controller: _ctl!,
           ownServer: t.serverId == widget.server.serverId,
+          client: widget.client,
         ),
       ),
     );
@@ -231,7 +245,8 @@ class _SyncPageState extends State<SyncPage> {
                   padding: EdgeInsets.fromLTRB(8, 0, 8, 12),
                   child: Text(
                     '把手机上的文件夹上传到电脑的片库。App 打开时自动同步；'
-                    '在后台时约每 15 分钟同步一次（受系统限制）。手机上的文件始终保留。',
+                    '在后台时约每 15 分钟同步一次（受系统限制）。手机上的文件默认保留，'
+                    '也可以按文件夹选择“确认后删除”。',
                     style: TextStyle(color: NightColors.ash, height: 1.5),
                   ),
                 ),
@@ -242,6 +257,17 @@ class _SyncPageState extends State<SyncPage> {
                     onTap: () async {
                       await PlatformService.requestNotifications();
                       await _checkAccess();
+                    },
+                  ),
+                if (_global case final g?)
+                  _Notice(
+                    text: '已暂停删除所有手机文件：${g.reason}。上传照常进行。',
+                    action: '恢复删除',
+                    alert: true,
+                    onTap: () async {
+                      if (!await confirmResume(context, const [])) return;
+                      await _db!.resumeGlobalBreaker();
+                      await _reload();
                     },
                   ),
                 if (_tasks.isEmpty)
@@ -358,6 +384,18 @@ class _SyncPageState extends State<SyncPage> {
               ),
               const SizedBox(height: 8),
               Text(status, style: faint),
+              if (t.breaker)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '已暂停删除：${t.breakerReason ?? ''}',
+                    style: const TextStyle(
+                      color: _alert,
+                      fontSize: 13,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
               if (busy)
                 Padding(
                   padding: const EdgeInsets.only(top: 6, right: 8),
@@ -366,7 +404,8 @@ class _SyncPageState extends State<SyncPage> {
               const SizedBox(height: 4),
               Text(
                 '待传 ${c.waiting} · 已传 ${c.done} · 错误 ${c.problems}'
-                '${c.observing > 0 ? ' · 等待写入完成 ${c.observing}' : ''}',
+                '${c.observing > 0 ? ' · 等待写入完成 ${c.observing}' : ''}'
+                '${t.deleteMode || c.waitingDelete + c.deleted > 0 ? '\n等待删除 ${c.waitingDelete} · 已删除 ${c.deleted}' : ''}',
                 style: faint,
               ),
               if (own)
@@ -415,11 +454,15 @@ class _Notice extends StatelessWidget {
     required this.text,
     required this.action,
     required this.onTap,
+    this.alert = false,
   });
 
   final String text;
   final String action;
   final VoidCallback onTap;
+
+  /// 醒目显示（熔断）。
+  final bool alert;
 
   @override
   Widget build(BuildContext context) => Card(
@@ -432,7 +475,10 @@ class _Notice extends StatelessWidget {
         children: [
           Text(
             text,
-            style: const TextStyle(color: NightColors.ash, height: 1.5),
+            style: TextStyle(
+              color: alert ? _alert : NightColors.ash,
+              height: 1.5,
+            ),
           ),
           Align(
             alignment: Alignment.centerRight,
@@ -460,7 +506,8 @@ class _AccessGuide extends StatelessWidget {
         const SizedBox(height: 12),
         const Text(
           '同步要读取你选择的手机文件夹（如相机、下载）。请在系统设置里为 LAN File Browser '
-          '打开“允许访问所有文件”，然后返回这里。\n\n本功能只读取并上传文件，不会删除手机上的任何文件。',
+          '打开“允许访问所有文件”，然后返回这里。\n\n默认只读取并上传文件；只有你为某个文件夹选择'
+          '“确认后删除”时，才会在确认电脑上已完整保存后删除手机上的文件。',
           style: TextStyle(color: NightColors.ash, height: 1.6),
         ),
         const SizedBox(height: 24),
@@ -470,7 +517,39 @@ class _AccessGuide extends StatelessWidget {
   );
 }
 
-/// 任务详情：文件夹、目标片库、处理方式、出错 / 保留的文件及原因。
+/// 恢复删除前的确认（08 §9.6）：展示受影响（等待删除中）的文件。
+Future<bool> confirmResume(
+  BuildContext context,
+  List<SyncFile> affected,
+) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复删除手机文件？'),
+        content: SingleChildScrollView(
+          child: Text(
+            '请先确认电脑上的文件没有问题。恢复后，到期的文件仍会逐个当场确认后才删除。'
+            '${affected.isEmpty ? '' : '\n\n等待删除的文件（${affected.length} 个）：\n'
+                      '${affected.take(20).map((f) => f.rel).join('\n')}'
+                      '${affected.length > 20 ? '\n…' : ''}'}',
+            style: const TextStyle(height: 1.5),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('恢复删除'),
+          ),
+        ],
+      ),
+    ) ==
+    true;
+
+/// 任务详情：文件夹、目标片库、处理方式、熔断、删除记录、出错 / 保留的文件及原因。
 class SyncTaskPage extends StatefulWidget {
   const SyncTaskPage({
     super.key,
@@ -478,12 +557,16 @@ class SyncTaskPage extends StatefulWidget {
     required this.db,
     required this.controller,
     required this.ownServer,
+    required this.client,
   });
 
   final SyncTask task;
   final SyncDb db;
   final SyncController controller;
   final bool ownServer;
+
+  /// 取回用（`/api/download`）。
+  final LfbClient client;
 
   @override
   State<SyncTaskPage> createState() => _SyncTaskPageState();
@@ -492,6 +575,7 @@ class SyncTaskPage extends StatefulWidget {
 class _SyncTaskPageState extends State<SyncTaskPage> {
   List<SyncFile>? _problems;
   late bool _wifiOnly = widget.task.wifiOnly;
+  late SyncTask _task = widget.task;
 
   @override
   void initState() {
@@ -506,7 +590,35 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
 
   Future<void> _load() async {
     final p = await widget.db.problemFiles(widget.task.id);
-    if (mounted) setState(() => _problems = p);
+    final t = await widget.db.task(widget.task.id);
+    if (mounted) {
+      setState(() {
+        _problems = p;
+        if (t != null) _task = t;
+      });
+    }
+  }
+
+  /// 改处理方式（08 §9.4）：改为删除需二次确认、只对之后上传的文件生效；
+  /// 改为保留立即生效，所有尚未删除的等待项转为保留。
+  Future<void> _setMode(String mode, int grace) async {
+    final t = _task;
+    if (mode == 'delete' && !t.deleteMode) {
+      if (!await confirmDeleteMode(context, grace)) return;
+    }
+    await widget.db.setMode(t.id, mode, graceDays: grace);
+    await _load();
+    if (mounted && mode == 'keep' && t.deleteMode) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已改为保留：等待删除的文件不会再被删除')));
+    }
+  }
+
+  Future<void> _resume() async {
+    final affected = await widget.db.affectedByBreaker(_task.id);
+    if (!mounted || !await confirmResume(context, affected)) return;
+    await widget.db.resumeDeletes(_task.id);
+    await _load();
   }
 
   Future<void> _retry(SyncFile f) async {
@@ -519,7 +631,10 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('移除这个同步文件夹？'),
-        content: const Text('只移除这台手机上的同步设置和记录，手机和电脑上的文件都不会被删除。'),
+        content: const Text(
+          '只移除这台手机上的同步设置和记录（删除记录保留），手机和电脑上的文件都不会被删除，'
+          '等待删除的文件也不会再被删除。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -540,7 +655,7 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
 
   @override
   Widget build(BuildContext context) {
-    final t = widget.task;
+    final t = _task;
     const faint = TextStyle(color: NightColors.ash, height: 1.4);
     final problems = _problems;
     return Scaffold(
@@ -559,15 +674,40 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
               style: faint,
             ),
           ),
-          const ListTile(
-            title: Text('手机上的文件'),
-            subtitle: Text('保留（上传后不删除）', style: faint),
-            trailing: Icon(Icons.check, color: NightColors.moss),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text('手机上的文件', style: faint),
           ),
-          const ListTile(
-            enabled: false,
-            title: Text('确认后删除'),
-            subtitle: Text('以后的版本提供', style: faint),
+          SyncModePicker(
+            mode: t.mode,
+            graceDays: t.graceDays,
+            onMode: (m) => _setMode(m, t.graceDays),
+            onGrace: (d) => _setMode(t.mode, d),
+          ),
+          if (t.breaker)
+            ListTile(
+              leading: const Icon(Icons.warning_amber, color: _alert),
+              title: const Text('已暂停删除', style: TextStyle(color: _alert)),
+              subtitle: Text(
+                '${t.breakerReason ?? ''}\n上传照常进行；确认电脑上的文件没有问题后再恢复。',
+                style: faint,
+              ),
+              trailing: TextButton(
+                onPressed: _resume,
+                child: const Text('恢复删除'),
+              ),
+            ),
+          ListTile(
+            leading: const Icon(Icons.history),
+            title: const Text('删除记录'),
+            subtitle: const Text('已从手机删除的文件，可从电脑取回', style: faint),
+            trailing: const Icon(Icons.chevron_right, color: NightColors.ash),
+            onTap: () => Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) =>
+                    SyncLogPage(task: t, db: widget.db, client: widget.client),
+              ),
+            ),
           ),
           SwitchListTile(
             title: const Text('仅 Wi-Fi'),

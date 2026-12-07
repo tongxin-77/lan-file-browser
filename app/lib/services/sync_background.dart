@@ -12,6 +12,7 @@ import 'discovery.dart';
 import 'platform.dart';
 import 'server_store.dart';
 import 'sync_db.dart';
+import 'sync_delete.dart';
 import 'sync_engine.dart';
 import 'sync_lease.dart';
 import 'sync_policy.dart';
@@ -41,7 +42,7 @@ abstract final class BackgroundMeta {
 /// - 每个任务先取租约（与前台互斥），扫描后有待传文件时请求升级为前台服务；
 /// - [stop]（系统停止 Worker、前台服务超时、通知上点“停止”）、租约丢失、播放视频、
 ///   未升级时超过 [plainLimit] → 在块之间安全停止，`uploading` 与服务端会话保留，下次续传；
-/// - 不含任何删除手机文件的代码，状态只沿 P2 状态机的保留方向变化（R1、R8）。
+/// - 删除模式（P4）的删除阶段在上传之后、持租约执行（`sync_delete.dart`）；本文件不含删除调用。
 class BackgroundSync {
   BackgroundSync({
     required this.db,
@@ -51,6 +52,8 @@ class BackgroundSync {
     this.network,
     ValueListenable<bool>? playback,
     this.hasAccess,
+    this.onBreaker,
+    this.onDeleted,
     DateTime Function()? clock,
     this.hasher,
     this.stableFor = const Duration(seconds: 60),
@@ -70,6 +73,10 @@ class BackgroundSync {
   final NetworkProbe? network;
   final ValueListenable<bool> playback;
   final Future<bool> Function()? hasAccess;
+
+  /// 熔断通知 / 删除后通知媒体库（P4）。
+  final BreakerNotice? onBreaker;
+  final void Function(String path)? onDeleted;
   final DateTime Function() clock;
   final Hasher? hasher;
   final Duration stableFor;
@@ -145,7 +152,7 @@ class BackgroundSync {
       (byServer[t.serverId] ??= []).add(t);
     }
     final notes = <String>[];
-    var uploaded = 0;
+    var uploaded = 0, deleted = 0;
     final ticker = Timer.periodic(progressEvery, (_) => _report(tasks));
     try {
       for (final MapEntry(key: serverId, value: list) in byServer.entries) {
@@ -181,11 +188,15 @@ class BackgroundSync {
             hasher: hasher,
             stableFor: stableFor,
             chunkSize: chunkSize,
+            hasAccess: hasAccess,
+            onBreaker: onBreaker,
+            onDeleted: onDeleted,
           );
           for (final t in ready) {
             if (_halt) break;
             final r = await _runTask(engine, t);
             uploaded += r.uploaded;
+            deleted += r.deleted;
             if (r.note case final n?) notes.add(n);
             if (r.all) break;
           }
@@ -200,11 +211,12 @@ class BackgroundSync {
     if (_overTime) notes.add('后台时间用完，下次继续');
     return [
       uploaded > 0 ? '已上传 $uploaded 个文件' : '没有新上传的文件',
+      if (deleted > 0) '已删除 $deleted 个手机文件',
       ...notes,
     ].join('；');
   }
 
-  Future<({int uploaded, String? note, bool all})> _runTask(
+  Future<({int uploaded, int deleted, String? note, bool all})> _runTask(
     SyncEngine engine,
     SyncTask task,
   ) async {
@@ -217,40 +229,58 @@ class BackgroundSync {
       heartbeat: heartbeat,
     );
     if (lease == null) {
-      return (uploaded: 0, note: '${task.folderName} 正在前台同步', all: false);
+      return (
+        uploaded: 0,
+        deleted: 0,
+        note: '${task.folderName} 正在前台同步',
+        all: false,
+      );
     }
-    var uploaded = 0;
+    var uploaded = 0, deleted = 0;
     try {
       while (!_halt) {
         final current = await db.task(task.id);
         if (current == null || current.paused) break;
         final res = await engine.run(
           current,
+          lease: lease,
           shouldStop: () => _halt || lease.lost || playback.value,
           onProgress: (text, _) => _phase = text,
           afterScan: (_) => _maybePromote(task.id),
         );
         uploaded += res.uploaded;
+        deleted += res.deleted;
         if (lease.lost) {
-          return (uploaded: uploaded, note: '前台接管了同步', all: false);
+          return (
+            uploaded: uploaded,
+            deleted: deleted,
+            note: '前台接管了同步',
+            all: false,
+          );
         }
         if (res.stop != SyncStop.none) {
           return (
             uploaded: uploaded,
+            deleted: deleted,
             note: res.message,
             all: res.stop == SyncStop.all,
           );
         }
         if (playback.value && !_halt) {
           if (await _waitPlaybackEnd()) continue;
-          return (uploaded: uploaded, note: '播放时间较长，下次继续', all: false);
+          return (
+            uploaded: uploaded,
+            deleted: deleted,
+            note: '播放时间较长，下次继续',
+            all: false,
+          );
         }
         break;
       }
     } finally {
       await lease.release();
     }
-    return (uploaded: uploaded, note: null, all: false);
+    return (uploaded: uploaded, deleted: deleted, note: null, all: false);
   }
 
   /// 扫描后有待传文件 → 请求升级为前台服务（每次运行只试一次）。
@@ -314,6 +344,14 @@ Future<void> refreshSyncSchedule([SyncDb? db]) async {
   } on Object {
     // 调度失败不影响前台使用
   }
+}
+
+/// 熔断通知（08 §9.6）：[task] 为 null 是全局熔断。
+void notifySyncBreaker(SyncTask? task, String reason) {
+  PlatformService.notifySyncAlert(
+    '已暂停删除手机文件',
+    task == null ? reason : '${task.folderName}：$reason',
+  );
 }
 
 /// 原生通道实现的宿主。
@@ -381,6 +419,8 @@ Future<void> backgroundSyncMain() async {
       network: PlatformService.networkState,
       playback: playing,
       hasAccess: PlatformService.hasAllFilesAccess,
+      onBreaker: notifySyncBreaker,
+      onDeleted: PlatformService.scanMedia,
     );
     if (stopRequested) job.stop();
     await job.run();

@@ -255,6 +255,27 @@ class PlatformService {
     }
   }
 
+  /// 通知媒体库某路径已变化（删除 / 取回后相册刷新，08 §9.5、§9.9）。失败静默。
+  static Future<void> scanMedia(String path) async {
+    try {
+      await _channel.invokeMethod<void>('scanMedia', path);
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 需要用户处理的同步提醒通知（熔断，08 §9.6）。失败静默。
+  static Future<void> notifySyncAlert(String title, String text) async {
+    try {
+      await _channel.invokeMethod<void>('notifySyncAlert', {
+        'title': title,
+        'text': text,
+      });
+    } on Exception {
+      // 忽略
+    }
+  }
+
   /// 是否已“不限制电池”（忽略电池优化）。
   static Future<bool> isIgnoringBatteryOptimizations() async {
     try {

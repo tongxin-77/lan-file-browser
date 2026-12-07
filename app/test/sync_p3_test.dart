@@ -260,12 +260,15 @@ void main() {
       srv.intercept = (req) {
         if (req.method == 'PUT' && ++puts == 2) {
           // 模拟本执行者被冻结超过 2 分钟、另一执行者接管
+          // 直接改写持有者：不受心跳续期先后影响（原先靠过期接管，心跳抢先续期时偶发失败）
           now = now.add(const Duration(minutes: 3));
-          db.acquireLease(
-            t.id,
-            'ui-other',
-            now: now.millisecondsSinceEpoch,
-            ttl: const Duration(minutes: 2),
+          db.db.rawUpdate(
+            'UPDATE sync_leases SET owner = ?, expires_at = ? WHERE task_id = ?',
+            [
+              'ui-other',
+              now.add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+              t.id,
+            ],
           );
         }
         return null;
@@ -671,6 +674,17 @@ void main() {
             'breaker INTEGER NOT NULL DEFAULT 0, breaker_reason TEXT, '
             'breaker_at INTEGER, last_scan_at INTEGER, last_sync_at INTEGER, '
             'created_at INTEGER NOT NULL)',
+          );
+          // v1 的另两张表（P4 的 v3 升级会给它们加列）
+          await d.execute(
+            'CREATE TABLE sync_files(task_id INTEGER NOT NULL, rel TEXT NOT NULL, '
+            'state TEXT NOT NULL, PRIMARY KEY(task_id, rel))',
+          );
+          await d.execute(
+            'CREATE TABLE delete_log(id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'task_id INTEGER NOT NULL, src TEXT NOT NULL, share_id TEXT NOT NULL, '
+            'server_id TEXT NOT NULL, remote_path TEXT, size INTEGER NOT NULL, '
+            'sha256 TEXT NOT NULL, deleted_at INTEGER NOT NULL, result TEXT NOT NULL)',
           );
           await d.insert('sync_tasks', {
             'server_id': 'srv',
