@@ -36,6 +36,7 @@ class _SyncAddPageState extends State<SyncAddPage> {
   Share? _share;
   String? _folder;
   final _name = TextEditingController();
+  bool _wifiOnly = true;
   bool _saving = false;
 
   @override
@@ -103,6 +104,7 @@ class _SyncAddPageState extends State<SyncAddPage> {
       folder: folder,
       folderName: name,
       now: DateTime.now().millisecondsSinceEpoch,
+      wifiOnly: _wifiOnly,
     );
     if (mounted) Navigator.of(context).pop(true);
   }
@@ -172,6 +174,12 @@ class _SyncAddPageState extends State<SyncAddPage> {
             enabled: false,
             title: Text('确认后删除'),
             subtitle: Text('以后的版本提供', style: faint),
+          ),
+          SwitchListTile(
+            title: const Text('仅 Wi-Fi'),
+            subtitle: const Text('只在不按流量计费的 Wi-Fi 下同步', style: faint),
+            value: _wifiOnly,
+            onChanged: (v) => setState(() => _wifiOnly = v),
           ),
           Padding(
             padding: const EdgeInsets.all(16),

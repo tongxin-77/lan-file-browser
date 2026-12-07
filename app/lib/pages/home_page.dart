@@ -172,7 +172,11 @@ class _HomePageState extends State<HomePage> {
     onCheck: () => updateChecker.checkNow(widget.client),
     onSync: () => Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => SyncPage(server: widget.server, client: widget.client),
+        builder: (_) => SyncPage(
+          server: widget.server,
+          client: widget.client,
+          controller: foregroundSync.controller,
+        ),
       ),
     ),
   );

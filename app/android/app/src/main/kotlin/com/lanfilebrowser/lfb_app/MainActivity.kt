@@ -1,14 +1,11 @@
 package com.lanfilebrowser.lfb_app
 
-import android.content.Context
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -20,17 +17,16 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.net.Inet4Address
 import kotlin.math.roundToInt
 
+// 绑定 Wi-Fi 绕过 VPN 已移到 LfbApplication（进程级，后台同步也生效，docs/08-sync.md 9.7）；
+// 自动发现、VPN 检测、全部文件访问判定等不依赖 Activity 的方法在 PlatformCommon（与后台引擎共用）。
 class MainActivity : FlutterActivity() {
     private var wifiLock: WifiManager.WifiLock? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
-    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var notificationAsked = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        bindProcessToWifi()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.lanfilebrowser/platform")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -42,18 +38,6 @@ class MainActivity : FlutterActivity() {
                         releaseWifiLock()
                         result.success(null)
                     }
-                    "isVpnActive" -> result.success(isVpnActive())
-                    // 局域网自动发现（docs/01-connection.md 2.2）
-                    "acquireMulticastLock" -> {
-                        acquireMulticastLock()
-                        result.success(null)
-                    }
-                    "releaseMulticastLock" -> {
-                        releaseMulticastLock()
-                        result.success(null)
-                    }
-                    "wifiAddress" -> result.success(wifiAddress())
-                    "deviceName" -> result.success("${Build.MANUFACTURER} ${Build.MODEL}")
                     // 加密片库：最近任务缩略图空白、禁止截屏（docs/04-vault.md 8）
                     "setSecure" -> {
                         if (call.arguments == true) {
@@ -98,12 +82,29 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     // 手机文件夹同步：全部文件访问（docs/08-sync.md 9.1）
-                    "hasAllFilesAccess" -> result.success(hasAllFilesAccess())
                     "requestAllFilesAccess" -> {
                         requestAllFilesAccess()
                         result.success(null)
                     }
                     "storageRoots" -> result.success(storageRoots())
+                    // 后台同步：通知权限、电池优化、应用设置（docs/08-sync.md 9.1、9.7）
+                    "requestNotifications" -> {
+                        requestNotifications()
+                        result.success(null)
+                    }
+                    "requestIgnoreBatteryOptimizations" -> {
+                        requestIgnoreBatteryOptimizations()
+                        result.success(null)
+                    }
+                    "openAppSettings" -> {
+                        openSettings(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName"),
+                            )
+                        )
+                        result.success(null)
+                    }
                     // App 更新兜底：系统浏览器打开 Release 页面（docs/02-release.md 5.2）
                     "openUrl" -> result.success(
                         try {
@@ -116,18 +117,60 @@ class MainActivity : FlutterActivity() {
                             false
                         }
                     )
-                    else -> result.notImplemented()
+                    else -> if (!PlatformCommon.handle(this, call, result)) {
+                        result.notImplemented()
+                    }
                 }
             }
     }
 
-    private fun hasAllFilesAccess(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
+    // Android 13+ 首次弹系统授权框（永久拒绝后系统不再弹框，因此之后改为打开通知设置）；
+    // 更低版本无运行时权限，通知被关时打开本 App 通知设置
+    private fun requestNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationAsked &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationAsked = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+            return
         }
+        openSettings(
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        )
+    }
+
+    // 自装 APK 不受商店政策限制，直接弹系统“忽略电池优化”确认框；不支持时打开电池优化列表
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"),
+                )
+            )
+        } catch (e: Exception) {
+            openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }
+
+    private fun openSettings(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+            } catch (ignored: Exception) {
+            }
+        }
+    }
 
     // Android 11+ 跳系统设置手动开启；更低版本请求存储运行时权限（结果由 Dart 回到前台后重新判定）
     private fun requestAllFilesAccess() {
@@ -233,97 +276,14 @@ class MainActivity : FlutterActivity() {
         wifiLock = null
     }
 
-    private fun acquireMulticastLock() {
-        if (multicastLock?.isHeld == true) return
-        try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            multicastLock = wm.createMulticastLock("lfb:discovery").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (ignored: Exception) {
-        }
-    }
-
-    private fun releaseMulticastLock() {
-        multicastLock?.let { if (it.isHeld) it.release() }
-        multicastLock = null
-    }
-
-    // Wi-Fi / 有线（非 VPN）网络的 IPv4 "地址/前缀"，供 Dart 计算子网广播地址
-    private fun wifiAddress(): String? {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
-        @Suppress("DEPRECATION")
-        for (n in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(n) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-            ) continue
-            val lp = cm.getLinkProperties(n) ?: continue
-            for (la in lp.linkAddresses) {
-                val a = la.address
-                if (a is Inet4Address) return "${a.hostAddress}/${la.prefixLength}"
-            }
-        }
-        return null
-    }
-
-    // 开着 VPN 时让整个进程绕过 VPN 走 Wi-Fi（docs/01-connection.md 7.1）。
-    // 默认 NetworkRequest 带 NOT_VPN，只匹配底层 Wi-Fi；VPN 不允许绕过时绑定失败，忽略即可。
-    private fun bindProcessToWifi() {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .build()
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            private var bound: Network? = null
-
-            override fun onAvailable(network: Network) {
-                try {
-                    if (cm.bindProcessToNetwork(network)) bound = network
-                } catch (ignored: Exception) {
-                }
-            }
-
-            override fun onLost(network: Network) {
-                if (network != bound) return
-                bound = null
-                try {
-                    cm.bindProcessToNetwork(null)
-                } catch (ignored: Exception) {
-                }
-            }
-        }
-        try {
-            cm.registerNetworkCallback(request, callback)
-            wifiCallback = callback
-        } catch (ignored: Exception) {
-        }
-    }
-
-    private fun isVpnActive(): Boolean {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
-        @Suppress("DEPRECATION")
-        return cm.allNetworks.any {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        }
-    }
 
     companion object {
         private const val REQUEST_STORAGE = 4201
+        private const val REQUEST_NOTIFICATIONS = 4202
     }
 
     override fun onDestroy() {
         releaseWifiLock()
-        releaseMulticastLock()
-        wifiCallback?.let {
-            try {
-                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
-            } catch (ignored: Exception) {
-            }
-        }
-        wifiCallback = null
         super.onDestroy()
     }
 }

@@ -7,6 +7,7 @@ import 'pages/home_page.dart';
 import 'pages/startup_page.dart';
 import 'services/discovery.dart';
 import 'services/server_store.dart';
+import 'services/sync_foreground.dart';
 import 'services/update_checker.dart';
 import 'services/vault.dart';
 import 'theme.dart';
@@ -18,6 +19,9 @@ final lanDiscovery = LanDiscovery();
 /// 加密片库会话（仅内存）；上锁时清空图片内存缓存并回到首页（04 §8）。
 final vaultController = VaultController()..onLocked = _onVaultLocked;
 final updateChecker = UpdateChecker(() => navigatorKey.currentContext);
+
+/// 前台近实时同步（08 §9.7）：连接到电脑后启动，回连接页时停止。
+final foregroundSync = SyncForeground();
 
 void _onVaultLocked() {
   PaintingBinding.instance.imageCache
@@ -86,10 +90,12 @@ void openHome(SavedServer server, String token) {
     (_) => false,
   );
   updateChecker.start(client); // 连接成功后检查更新与电脑端版本（02 §5）
+  foregroundSync.attach(server, client).ignore();
 }
 
 void showConnectPage({String? message}) {
   vaultController.lock();
+  foregroundSync.detach();
   navigatorKey.currentState?.pushAndRemoveUntil(
     MaterialPageRoute<void>(builder: (_) => ConnectPage(message: message)),
     (_) => false,

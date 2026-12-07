@@ -1,0 +1,140 @@
+package com.lanfilebrowser.lfb_app
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import androidx.core.app.NotificationManagerCompat
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.net.Inet4Address
+
+/**
+ * `com.lanfilebrowser/platform` 通道中不依赖 Activity 的方法：前台（MainActivity）与
+ * 后台同步引擎（SyncWorker，docs/08-sync.md 9.7）共用。
+ */
+object PlatformCommon {
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    /** 处理 [call]；不认识的方法返回 false（由调用方决定 notImplemented）。 */
+    fun handle(context: Context, call: MethodCall, result: MethodChannel.Result): Boolean {
+        val ctx = context.applicationContext
+        when (call.method) {
+            // 局域网自动发现（docs/01-connection.md 2.2）
+            "acquireMulticastLock" -> {
+                acquireMulticastLock(ctx)
+                result.success(null)
+            }
+            "releaseMulticastLock" -> {
+                releaseMulticastLock()
+                result.success(null)
+            }
+            "wifiAddress" -> result.success(wifiAddress(ctx))
+            "isVpnActive" -> result.success(isVpnActive(ctx))
+            "deviceName" -> result.success("${Build.MANUFACTURER} ${Build.MODEL}")
+            // 手机文件夹同步（docs/08-sync.md 9.1、9.7）
+            "hasAllFilesAccess" -> result.success(hasAllFilesAccess(ctx))
+            "networkState" -> result.success(networkState(ctx))
+            "setPlaybackActive" -> {
+                SyncBridge.setPlaying(call.arguments == true)
+                result.success(null)
+            }
+            "isPlaybackActive" -> result.success(SyncBridge.playing)
+            "scheduleSync" -> {
+                SyncScheduler.schedule(ctx, call.argument<Boolean>("unmetered") ?: true)
+                result.success(null)
+            }
+            "cancelSync" -> {
+                SyncScheduler.cancel(ctx)
+                result.success(null)
+            }
+            "notificationsAllowed" -> result.success(
+                NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+            )
+            "isIgnoringBatteryOptimizations" -> result.success(
+                ctx.getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
+            )
+            else -> return false
+        }
+        return true
+    }
+
+    private fun acquireMulticastLock(ctx: Context) {
+        if (multicastLock?.isHeld == true) return
+        try {
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wm.createMulticastLock("lfb:discovery").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        multicastLock?.let { if (it.isHeld) it.release() }
+        multicastLock = null
+    }
+
+    // Wi-Fi / 有线（非 VPN）网络的 IPv4 "地址/前缀"，供 Dart 计算子网广播地址
+    private fun wifiAddress(ctx: Context): String? {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+        @Suppress("DEPRECATION")
+        for (n in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (!isLan(caps)) continue
+            val lp = cm.getLinkProperties(n) ?: continue
+            for (la in lp.linkAddresses) {
+                val a = la.address
+                if (a is Inet4Address) return "${a.hostAddress}/${la.prefixLength}"
+            }
+        }
+        return null
+    }
+
+    /**
+     * 同步“仅 Wi-Fi”判定（docs/08-sync.md 9.1）：wifi = 有非 VPN 的 Wi-Fi / 有线网络；
+     * unmetered = 其中有不按流量计费的（手机热点等计费 Wi-Fi 不算，与 WorkManager UNMETERED 一致）。
+     */
+    private fun networkState(ctx: Context): Map<String, Boolean> {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            ?: return mapOf("wifi" to false, "unmetered" to false)
+        var wifi = false
+        var unmetered = false
+        @Suppress("DEPRECATION")
+        for (n in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (!isLan(caps)) continue
+            wifi = true
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) unmetered = true
+        }
+        return mapOf("wifi" to wifi, "unmetered" to unmetered)
+    }
+
+    private fun isLan(caps: NetworkCapabilities): Boolean =
+        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+
+    private fun isVpnActive(ctx: Context): Boolean {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return false
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.any {
+            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    private fun hasAllFilesAccess(ctx: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+}

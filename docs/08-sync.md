@@ -399,7 +399,7 @@ flowchart TD
 
 `delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`（`ok` / `failed`）。只增不改，不自动清理。
 
-库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 1；P2 已建 `delete_log` 表但不使用）。移除任务只删本地 `sync_tasks` / `sync_files` 记录，不碰任何文件。
+库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 2：v1 为 P2 的三张表，P2 已建 `delete_log` 表但不使用；v2（P3）增加租约表 `sync_leases` 与键值表 `sync_meta`（最近一次后台运行），由 `onUpgrade` 补建）。移除任务只删本地 `sync_tasks` / `sync_files` 记录，不碰任何文件。
 
 ### 9.4 状态机
 
@@ -470,17 +470,20 @@ stateDiagram-v2
 
 | 场景 | 设计 |
 | ---- | ---- |
-| 前台 | App 在前台时：每个任务文件夹用 `FileObserver`（按目录注册，子目录逐个注册；目录过多时只注册前 1000 个，其余靠轮询）监听，变化去抖后扫描；另每 60 秒轮询一次（满足稳定性门槛也需要再扫） |
-| 后台 | WorkManager 周期任务（最小 15 分钟），约束 `NetworkType.UNMETERED`（`wifi_only` 时）；执行时先按 01 §6 的方式找电脑（已知地址 + UDP 发现），不可达直接结束 |
-| 长时间上传 | 有待传文件时尝试 `setForeground` 升级为前台服务（`foregroundServiceType="dataSync"`，常驻通知显示进度与“暂停”）传完后结束；被系统拒绝（Android 12+ 后台启动前台服务限制，抛 `ForegroundServiceStartNotAllowedException`）时，在普通 Worker 的执行时限（约 10 分钟）内能传多少传多少，下次周期继续（实现时核实 WorkManager 当前文档） |
-| Android 14 | 前台服务必须在 Manifest 声明 `foregroundServiceType="dataSync"` 并申请 `FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC` |
-| Android 15 | `dataSync` 前台服务每 24 小时累计约 6 小时上限，超时系统回调 `Service.onTimeout`，须在几秒内 `stopSelf`（否则崩溃）；`BOOT_COMPLETED` 广播中不允许启动 `dataSync` 前台服务——开机后只排 WorkManager 任务 |
-| 开机 | WorkManager 自身会在重启后恢复周期任务（需 `RECEIVE_BOOT_COMPLETED`，WorkManager 自带声明） |
-| 国产 ROM | 电池优化 / 自启动 / 后台运行限制会使 WorkManager 长时间不执行：任务页提供“后台同步设置”引导（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 需 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`；小米 / 华为 / OPPO / vivo 的自启动页只能给文字说明与尝试跳转），并显示“上次后台同步：x 小时前” |
-| VPN 绕过 | 现有 `bindProcessToWifi`（01 §7.1）在 `MainActivity` 中注册，后台无 Activity 时不生效。需移到 `Application.onCreate`（进程级，Activity 与后台 Worker / 前台服务都能用），或在 Worker / 服务启动时单独绑定、结束时视 Activity 是否存在决定是否解绑 |
-| 单实例 | 前台、Worker、前台服务可能同时被拉起：同一时刻只允许一个同步引擎运行（本地库中的租约行 + 心跳，超时 2 分钟可接管） |
-| 播放 | 本 App 正在播放视频时暂停上传（避免抢带宽造成卡顿），播放结束后继续；电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定。P2 只在“同步到电脑”页面打开时运行，离开页面即停止，播放页与同步不会同时活跃，无需额外处理；P3 后台同步时再实现 |
-| P2 前台手动 | 只在“同步到电脑”页面处于前台时运行：点“立即同步”→ 扫描 → 上传 → 仍有文件等待稳定或退避时每 60 秒（或退避到期）再扫；离开页面或 App 退到后台（`AppLifecycleListener.onHide`）→ 在块之间安全停止，`uploading` 与会话保留，下次先 HEAD 续传。全部任务合计最多 2 个同时运行，每任务 1 个文件；未做 FileObserver（P3）。`wifi_only` 列已建，P2 不判断网络类型 |
+| 前台 | App 可见且已连接电脑（`openHome`）时：`SyncForeground`（`lib/services/sync_foreground.dart`）每 60 秒对该电脑的全部未暂停任务触发一次同步（扫描只取 size / mtime，有就绪文件才上传），回到前台、播放结束时立即触发一次；同步页与它共用同一个 `SyncController`。**P3 实现改为定时轻量扫描，未用 `FileObserver`**，理由：R5 稳定性门槛（最后修改满 60 秒且两次扫描间隔 ≥ 60 秒）使新文件最早约 1–2 分钟后才能上传，FileObserver 只能把“首次发现”提前不到 1 分钟；而它不递归（每个子目录单独注册、inotify 数量有上限）、要原生 + 跨引擎通道，部分 ROM / FUSE 下事件不可靠。代价是前台期间每分钟遍历一次任务目录（大目录的耗电 / 发热待真机评估，07 §1） |
+| 后台 | WorkManager 周期任务 `lfb_sync`（15 分钟，`ExistingPeriodicWorkPolicy.UPDATE`），约束：全部未暂停任务都是 `wifi_only` → `NetworkType.UNMETERED`，否则 `CONNECTED`（`scheduleFor`）；没有任务则取消。App 启动、增删任务、改“仅 Wi-Fi” / 暂停时重排（`refreshSyncSchedule`）。执行时（`BackgroundSync`，`lib/services/sync_background.dart`）：读 shared_preferences 的服务器列表与 secure storage 的 token（后台引擎中照常可用，插件只依赖 applicationContext），按任务所属电脑分组 → `reconnect`（已知地址 + UDP 发现，校验 serverId）；无 token / 连不上 / 电脑不符 / 401 → 跳过该电脑、记录原因，下次再试（后台不清 token、不改已保存地址）；每个任务再按 `wifi_only` 判断当前网络 |
+| 后台引擎 | 原生 `SyncWorker`（`CoroutineWorker`，`android/.../SyncWorker.kt`）每次运行启动一个无界面 `FlutterEngine`，执行 `main.dart` 的 `@pragma('vm:entry-point') syncBackgroundMain`，同步逻辑与前台共用 Dart 实现；Dart 结束时回调 `finished`，Worker 销毁引擎 |
+| 长时间上传 | 扫描后有待传文件时 Dart 请求 `promote` → Worker `setForeground(ForegroundInfo(…, FOREGROUND_SERVICE_TYPE_DATA_SYNC))` 升级为前台服务（常驻通知：剩余文件数 / 字节、当前阶段、“本次停止”按钮；它只停本次，不取消周期任务）；传完自动结束。被拒绝（Android 12+ 后台启动限制：`setForeground` 抛 `IllegalStateException` / `ForegroundServiceStartNotAllowedException`）→ 降级：普通 Worker，Dart 在 9 分钟内（WorkManager 约 10 分钟上限）在块之间安全停止，下次周期继续 |
+| 停止 | Worker 被停止（约束不再满足、10 分钟上限、Android 15 超时、用户点“本次停止”）→ 通道 `stop` → Dart 在当前块传完后停止（`uploading` 与服务端会话保留，下次先 HEAD 续传），Worker 最多等 5 秒后销毁引擎；来不及停时状态同样停在 `uploading` / `pending`（只往保留方向） |
+| Android 14 | Manifest 以 `tools:node="merge"` 给 WorkManager 的 `SystemForegroundService` 声明 `foregroundServiceType="dataSync"`，申请 `FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC` |
+| Android 15 | `dataSync` 每 24 小时累计约 6 小时上限：WorkManager 2.10+ 的 `SystemForegroundService.onTimeout` 会以 `STOP_REASON_FOREGROUND_SERVICE_TIMEOUT` 停止 Worker 并结束服务（已核对 2.11.2 字节码），走上面的“停止”路径；开机后只由 WorkManager 恢复周期任务，不在 `BOOT_COMPLETED` 中启动前台服务 |
+| 开机 / 升级 | WorkManager 自身在重启、App 升级后恢复周期任务（`RECEIVE_BOOT_COMPLETED` 由 WorkManager 自带声明）；App 每次启动也会按现有任务重排一次 |
+| 国产 ROM | 同步页“后台同步”卡片：显示上次后台运行的时间与结果（`sync_meta`：开始 / 结束时间、结果文字；只有开始没有结束 = 正在进行或被系统中途杀掉）；未忽略电池优化时给“不限制电池”（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`，自装 APK 不受商店政策限制，失败退到电池优化列表）；小米 / 华为 / 荣耀 / OPPO / vivo 的自启动只给文字说明 +“打开应用设置”（各家自启动页 Intent 不稳定，未做跳转） |
+| VPN 绕过 | `bindProcessToWifi`（01 §7.1）已从 `MainActivity` 移到 `LfbApplication.onCreate`（进程级，前台与后台 Worker / 前台服务共用，不解绑）；后台运行期间另持 `WifiLock`（`lfb:sync`，与播放用的锁分开） |
+| 单实例 | 租约表 `sync_leases(task_id, owner, expires_at)`（`sync.db` v2）：每个执行者（前台控制器 `ui-*`、后台运行 `bg-*`）在运行 / 刷新索引前取该任务的租约，有效期 2 分钟、每 30 秒心跳续期，过期可被接管；续期失败（已被接管）→ 在块之间安全停止。获取 / 续期 / 释放都是单条 `UPDATE`（不用 UPSERT：minSdk 24 的系统 SQLite 为 3.9），获取时同时检查全部执行者合计的有效租约 < 2（9.2 并发上限）。同一进程的两个引擎经 sqflite 共用一个原生连接（`SqflitePlugin` 静态表），后台以 `rollbackActiveTransactionOnOpen: false` 打开且不 close；同步代码不跨引擎使用事务 |
+| 播放 | 本 App 播放页活跃时（`playbackActive`，进入置真、退出置假；原生 `SyncBridge` 转告后台引擎）暂停上传：前台在块之间停下、播放结束立即再触发；后台在块之间停下并等待（最长 30 分钟，超过则结束本次），播放结束后续传。电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定 |
+| 仅 Wi-Fi | `wifi_only` 已生效（前台、后台都遵守）：需有非 VPN 的 Wi-Fi / 有线网络且不按流量计费（`NET_CAPABILITY_NOT_METERED`，手机热点不算，与 `UNMETERED` 一致）；不满足时前台在任务卡片显示原因（“仅 Wi-Fi：当前没有连接 Wi-Fi”等），后台记入结果。新建任务与任务详情可开关 |
+| P2 前台手动 | 点“立即同步”→ 扫描 → 上传 → 仍有文件等待稳定或退避时每 60 秒（或退避到期）再扫；App 退到后台（`AppLifecycleListener.onHide`）→ 在块之间安全停止，`uploading` 与会话保留，下次先 HEAD 续传。全部任务合计最多 2 个同时运行，每任务 1 个文件（P3 起还受租约约束） |
 
 ### 9.8 刷新索引与对账
 
@@ -503,10 +506,10 @@ stateDiagram-v2
 
 | 项 | 用途 | 备注 |
 | ---- | ---- | ---- |
-| `workmanager`（Flutter 插件） | 周期后台任务 | 待选型；或原生 Kotlin WorkManager + MethodChannel |
-| 前台服务插件 | `dataSync` 前台服务与进度通知 | 待选型（如 `flutter_foreground_task`），需支持 Android 14 服务类型与 15 的 `onTimeout` |
-| `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` | 已加为直接依赖 `^2.4.6`（原为 flutter_cache_manager 的传递依赖）；测试用 dev 依赖 `sqflite_common_ffi`。前台与后台 isolate 共用同一库文件，靠 9.7 单实例保证一个写入者 |
-| 通知 | 熔断通知、进度通知 | 待选型（如 `flutter_local_notifications`） |
+| `androidx.work:work-runtime:2.11.2`（原生，`app/build.gradle.kts`） | 周期后台任务、`setForeground` 升级为 dataSync 前台服务 | **已选型（P3）**：原生 Kotlin `CoroutineWorker` + 后台 `FlutterEngine` + MethodChannel。未用 `workmanager` 插件：其前台服务配置是任务一开始就升级、整段常驻通知，不能“有待传文件才升级”、不能按文件数 / 字节更新通知与自定义“停止”，降级与 Android 15 超时行为不透明。未用 `flutter_foreground_task`：它是独立前台服务，同样受 Android 12+ 后台启动限制，且要另配周期调度，和 WorkManager 两套生命周期难以互斥。WorkManager 2.10+ 已处理 Android 15 `onTimeout`（2.11.2 字节码核对：停止原因 -128） |
+| 前台服务 | `dataSync` 前台服务与进度通知 | 用 WorkManager 自带的 `SystemForegroundService`（Manifest merge 声明类型），不另写 Service |
+| `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` / `sync_leases` / `sync_meta` | 已加为直接依赖 `^2.4.6`（原为 flutter_cache_manager 的传递依赖）；测试用 dev 依赖 `sqflite_common_ffi`。前台与后台引擎在同一进程共用同一原生连接（9.7 单实例），互斥靠租约 |
+| 通知 | 进度通知（P3）、熔断通知（P4） | 原生 `NotificationCompat`（渠道 `lfb_sync`，低重要性）；未引入 `flutter_local_notifications`（P4 熔断通知时再定） |
 | `MANAGE_EXTERNAL_STORAGE` | 全部文件访问 | 自装 APK，不受商店政策约束 |
 | `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="29"`） | Android 10 及以下 | 已声明（P2）；`MANAGE_EXTERNAL_STORAGE` 同。原生方法 `hasAllFilesAccess` / `requestAllFilesAccess` / `storageRoots` 在 `MainActivity` 的 `com.lanfilebrowser/platform` 通道 |
 | `POST_NOTIFICATIONS` | Android 13+ 通知 | 运行时申请 |
@@ -594,7 +597,7 @@ stateDiagram-v2
 | ---- | ---- | ---- |
 | P1 | 服务端：迁移 500–502、6.1–6.6 接口、7.1–7.6、新错误码、管理页同步来源与空间（第 10 节） | 11.1 全部通过。**进度**：接口、迁移、错误码、清理与 11.1 测试已完成（`internal/syncup`、`internal/api/sync_handlers.go`）；第 10 节管理页（`GET /api/admin/shares/{id}/sync` 与页面区块）未做 |
 | P2 | App 前台手动同步，**仅保留模式**：权限引导、任务管理、扫描与跳过规则、哈希、上传与续传、状态机（无删除边）、刷新索引 | 11.2 中 A2、A8–A12。**进度**：已实现（`lib/services/sync_*.dart`、`lib/pages/sync_page.dart`、`sync_add_page.dart`，入口：首页设置 →“同步到电脑”），测试 `test/sync_test.dart`（假服务端 `test/sync_fake_server.dart`）；未上真机（07 §1） |
-| P3 | 后台调度：WorkManager、前台服务、`bindProcessToWifi` 迁移、单实例、电池优化引导、FileObserver | 11.3 后台各项 |
+| P3 | 后台调度：WorkManager、前台服务、`bindProcessToWifi` 迁移、单实例、电池优化引导、前台近实时（定时扫描，未用 FileObserver，见 9.7） | 11.3 后台各项。**进度**：已实现（`lib/services/sync_background.dart`、`sync_foreground.dart`、`sync_lease.dart`、`sync_policy.dart`，原生 `SyncWorker.kt`、`PlatformCommon.kt`、`LfbApplication.kt`），测试 `test/sync_p3_test.dart`（租约并发 / 过期接管 / 释放、仅 Wi-Fi、播放暂停恢复、后台入口安全退出、模拟系统停止后续传）；原生部分只编译通过，未上真机（07 §1） |
 | P4 | 删除模式（**最后上线**）：verify、宽限期、熔断、删除日志与取回 | 11.2 全部；11.3 删除各项；先在开发者自己的手机上用宽限期 7 天跑满两周 |
 
 ## 13. 需同步更新
@@ -605,7 +608,7 @@ stateDiagram-v2
 | `server/internal/store/migrations.go` 注释 | ~~号段表增加 500–599~~（已改） |
 | 03-file-api.md | ~~§3 权限表 `upload` 行补“`/api/sync/*`”；§4.9 启动清理改为“只清理不在 `sync_uploads` 中的 `.lfb-upload-*`”并改用不覆盖改名；§7 错误码表加 6.7 的五个~~（已改） |
 | 04-vault.md | §7 隐藏范围补一行：同步接口对加密片库一律 `404` |
-| 01-connection.md | §7.1 绑定 Wi-Fi 的位置改到 Application（9.7） |
+| 01-connection.md | ~~§7.1 绑定 Wi-Fi 的位置改到 Application（9.7）~~（已改，P3） |
 | 管理页设计 v5 | 片库设置“同步来源”区块与空间提示 |
 | 07-notes.md | “后续实现须知”中的条目已更新为服务端 P1 进度；不覆盖改名在 FAT / exFAT、网络盘上的实测已补进 §1 |
 

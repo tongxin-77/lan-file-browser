@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 
 import 'sync_db.dart';
 import 'sync_engine.dart';
+import 'sync_lease.dart';
+import 'sync_policy.dart';
 
 /// 任务的运行状态（仅内存，供页面显示）。
 class TaskRun {
@@ -20,13 +22,41 @@ class TaskRun {
   String? message;
 }
 
-/// 前台手动同步（08 §12 P2）：页面在前台时运行，离开页面或 App 退到后台即 [stopAll]
-/// （在块之间安全停止，服务端会话保留，下次续传）。全部任务合计最多 2 个同时运行（08 §9.2）。
+/// 前台同步（08 §9.7）：App 在前台时运行（手动“立即同步”或 [SyncForeground] 定时触发），
+/// App 退到后台即 [stopAll]（在块之间安全停止，服务端会话保留，下次续传）。
+/// 全部任务合计最多 2 个同时运行（08 §9.2）。
+///
+/// P3：每个任务运行前取租约（与后台 Worker 互斥，08 §9.7 单实例）；遵守“仅 Wi-Fi”（[network]）；
+/// 本 App 播放视频时（[playback]）在块之间停下，播放结束后由 [SyncForeground] 再触发。
 class SyncController extends ChangeNotifier {
-  SyncController({required this.db, required this.engine});
+  SyncController({
+    required this.db,
+    required this.engine,
+    this.network,
+    this.playback,
+    String? owner,
+    this.leaseTtl = LeaseHolder.defaultTtl,
+    this.heartbeat = const Duration(seconds: 30),
+    DateTime Function()? clock,
+  }) : owner = owner ?? newLeaseOwner('ui'),
+       clock = clock ?? DateTime.now;
 
   final SyncDb db;
   final SyncEngine engine;
+
+  /// 当前网络；null 不判断“仅 Wi-Fi”。
+  final NetworkProbe? network;
+
+  /// 本 App 是否在播放视频；null 不暂停。
+  final ValueListenable<bool>? playback;
+
+  /// 本控制器的租约持有者标识。
+  final String owner;
+  final Duration leaseTtl;
+  final Duration heartbeat;
+
+  /// 租约计时用的时钟（测试注入）。
+  final DateTime Function() clock;
 
   static const maxRunning = 2;
 
@@ -61,13 +91,40 @@ class SyncController extends ChangeNotifier {
       ..phase = '准备中'
       ..fraction = null;
     _notify();
+    LeaseHolder? lease;
+    bool playing() => playback?.value ?? false;
     try {
+      final first = await db.task(taskId);
+      final blocked = first == null ? null : await _blocked(first);
+      if (blocked != null) {
+        r.message = blocked;
+        return true;
+      }
+      lease = await LeaseHolder.acquire(
+        db,
+        taskId,
+        owner,
+        clock: clock,
+        ttl: leaseTtl,
+        heartbeat: heartbeat,
+        maxActive: maxRunning,
+      );
+      if (lease == null) {
+        r.message = '后台或其他文件夹正在同步，稍后再试';
+        return true;
+      }
+      final held = lease;
       while (!_stop.contains(taskId)) {
         final task = await db.task(taskId);
         if (task == null) break;
+        final blocked = await _blocked(task);
+        if (blocked != null) {
+          r.message = blocked;
+          break;
+        }
         final res = await engine.run(
           task,
-          shouldStop: () => _stop.contains(taskId),
+          shouldStop: () => _stop.contains(taskId) || held.lost || playing(),
           onProgress: (text, f) {
             r
               ..phase = text
@@ -75,6 +132,14 @@ class SyncController extends ChangeNotifier {
             _notify();
           },
         );
+        if (held.lost) {
+          r.message = '后台正在同步这个文件夹';
+          break;
+        }
+        if (playing()) {
+          r.message = playbackPausedText;
+          break;
+        }
         if (res.stop == SyncStop.all) {
           r.message = res.message;
           stopAll();
@@ -107,6 +172,7 @@ class SyncController extends ChangeNotifier {
     } on Object catch (e) {
       r.message = '同步出错：$e';
     } finally {
+      await lease?.release();
       r
         ..running = false
         ..phase = null
@@ -114,6 +180,14 @@ class SyncController extends ChangeNotifier {
       _notify();
     }
     return true;
+  }
+
+  /// 不能运行的原因（播放中 / 仅 Wi-Fi 不满足）；可运行返回 null。
+  Future<String?> _blocked(SyncTask task) async {
+    if (playback?.value ?? false) return playbackPausedText;
+    if (!task.wifiOnly) return null;
+    final probe = network;
+    return probe == null ? null : wifiOnlyBlock(task, await probe());
   }
 
   Future<void> _sleep(int taskId, Duration d) {
@@ -151,7 +225,21 @@ class SyncController extends ChangeNotifier {
       ..refreshing = true
       ..message = null;
     _notify();
+    LeaseHolder? lease;
     try {
+      lease = await LeaseHolder.acquire(
+        db,
+        taskId,
+        owner,
+        clock: clock,
+        ttl: leaseTtl,
+        heartbeat: heartbeat,
+        maxActive: maxRunning,
+      );
+      if (lease == null) {
+        r.message = '后台或其他文件夹正在同步，稍后再试';
+        return null;
+      }
       final res = await engine.refreshIndex(
         task,
         onProgress: (text, f) {
@@ -164,6 +252,7 @@ class SyncController extends ChangeNotifier {
           '对账完成：一致 ${res.consistent} 个，新发现 ${res.found} 个，异常 ${res.anomalies} 个';
       return res;
     } finally {
+      await lease?.release();
       r
         ..refreshing = false
         ..phase = null;

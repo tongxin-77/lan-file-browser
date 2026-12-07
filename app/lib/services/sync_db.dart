@@ -29,6 +29,7 @@ class SyncTask {
     required this.folder,
     required this.folderName,
     this.mode = 'keep',
+    this.wifiOnly = true,
     this.paused = false,
     this.pauseReason,
     this.lastScanAt,
@@ -43,6 +44,7 @@ class SyncTask {
     folder: r['folder']! as String,
     folderName: r['folder_name']! as String,
     mode: r['mode'] as String? ?? 'keep',
+    wifiOnly: (r['wifi_only'] as int? ?? 1) != 0,
     paused: (r['paused'] as int? ?? 0) != 0,
     pauseReason: r['pause_reason'] as String?,
     lastScanAt: r['last_scan_at'] as int?,
@@ -60,6 +62,9 @@ class SyncTask {
   /// 客户端路径第一段（08 §5.2，已合法化）。
   final String folderName;
   final String mode;
+
+  /// 仅在不按流量计费的 Wi-Fi 下同步（08 §9.1，默认开）。
+  final bool wifiOnly;
   final bool paused;
   final String? pauseReason;
   final int? lastScanAt;
@@ -158,12 +163,18 @@ class SyncCounts {
 }
 
 /// 同步本地库（08 §9.3，sqflite）。删除模式用的 `delete_log` 本期只建表不使用。
+///
+/// 前台（Activity 引擎）与后台（WorkManager 拉起的 FlutterEngine）在同一进程内打开同一文件：
+/// sqflite Android 端按路径共用一个原生连接（`SqflitePlugin` 的静态表），各引擎只是各自的
+/// Dart `Database` 句柄。因此：后台用 [open] 的 `background: true`（不回滚别的引擎的事务）、
+/// 永不 close；同步代码只用单条语句（不跨引擎使用事务），互斥靠租约（[acquireLease]）。
 class SyncDb {
   SyncDb(this.db);
 
   final Database db;
 
-  static const _version = 1;
+  /// 1：P2 初始；2：租约 `sync_leases`、元数据 `sync_meta`（P3）。
+  static const _version = 2;
 
   static Future<SyncDb>? _shared;
 
@@ -171,22 +182,45 @@ class SyncDb {
   static Future<SyncDb> shared() => _shared ??= open();
 
   /// 打开（或创建）库；[factory] 供测试注入 ffi 实现，[path] 默认 `<databases>/sync.db`。
-  static Future<SyncDb> open({DatabaseFactory? factory, String? path}) async {
+  /// [background] 为真时不回滚其他引擎进行中的事务（sqflite 多 isolate 用法）。
+  static Future<SyncDb> open({
+    DatabaseFactory? factory,
+    String? path,
+    bool background = false,
+  }) async {
     final f = factory ?? databaseFactory;
     final p = path ?? '${await f.getDatabasesPath()}/sync.db';
     final db = await f.openDatabase(
       p,
       options: OpenDatabaseOptions(
         version: _version,
+        rollbackActiveTransactionOnOpen: background ? false : null,
         onCreate: (db, _) async {
-          for (final s in _schema) {
+          for (final s in [..._schema, ..._schemaV2]) {
             await db.execute(s);
+          }
+        },
+        onUpgrade: (db, from, _) async {
+          if (from < 2) {
+            for (final s in _schemaV2) {
+              await db.execute(s);
+            }
           }
         },
       ),
     );
     return SyncDb(db);
   }
+
+  static const _schemaV2 = [
+    // 每个任务一行：owner 为当前执行者（null = 空闲），expires_at 前有效（08 §9.7 单实例）
+    '''CREATE TABLE sync_leases(
+      task_id INTEGER PRIMARY KEY,
+      owner TEXT,
+      expires_at INTEGER NOT NULL DEFAULT 0
+    )''',
+    'CREATE TABLE sync_meta(k TEXT PRIMARY KEY, v TEXT)',
+  ];
 
   static const _schema = [
     '''CREATE TABLE sync_tasks(
@@ -257,6 +291,7 @@ class SyncDb {
     required String folder,
     required String folderName,
     required int now,
+    bool wifiOnly = true,
   }) => db.insert('sync_tasks', {
     'server_id': serverId,
     'share_id': shareId,
@@ -264,6 +299,7 @@ class SyncDb {
     'folder': folder,
     'folder_name': folderName,
     'mode': 'keep',
+    'wifi_only': wifiOnly ? 1 : 0,
     'created_at': now,
   });
 
@@ -426,4 +462,100 @@ class SyncDb {
     ))
       SyncFile.fromRow(r),
   ];
+
+  /// 待传文件数与剩余字节（pending + uploading，已扣除已上传偏移），供进度通知。
+  Future<({int files, int bytes})> remaining(Iterable<int> taskIds) async {
+    final ids = taskIds.toList();
+    if (ids.isEmpty) return (files: 0, bytes: 0);
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS n, SUM(COALESCE(size, 0) - upload_offset) AS b '
+      "FROM sync_files WHERE state IN ('pending', 'uploading') "
+      'AND task_id IN (${List.filled(ids.length, '?').join(',')})',
+      ids,
+    );
+    final r = rows.first;
+    return (files: r['n'] as int? ?? 0, bytes: r['b'] as int? ?? 0);
+  }
+
+  // ---- 租约（08 §9.7 单实例）----
+  //
+  // 前台 UI、后台 Worker（含升级后的前台服务）可能同时想跑同一任务。每个任务一行租约，
+  // 获取 / 续期 / 释放都是**单条** UPDATE（SQLite 语句级原子，跨引擎共用同一原生连接
+  // 或分别连接都成立；不用 UPSERT，minSdk 24 的系统 SQLite 为 3.9）。
+  // 执行者须在 [ttl] 内续期，否则视为已死，其他执行者可接管；续期失败的执行者须立即安全停止。
+
+  /// 为 [owner] 获取任务 [taskId] 的租约，有效期到 `now + ttl`。
+  /// 成功条件：空闲、已过期或本来就是 [owner]，且其他任务的有效租约数 < [maxActive]
+  /// （全部执行者合计的并发上限，08 §9.2）。
+  Future<bool> acquireLease(
+    int taskId,
+    String owner, {
+    required int now,
+    required Duration ttl,
+    int maxActive = 2,
+  }) async {
+    await db.rawInsert(
+      'INSERT OR IGNORE INTO sync_leases(task_id, owner, expires_at) VALUES(?, NULL, 0)',
+      [taskId],
+    );
+    final n = await db.rawUpdate(
+      'UPDATE sync_leases SET owner = ?, expires_at = ? '
+      'WHERE task_id = ? AND (owner IS NULL OR owner = ? OR expires_at <= ?) '
+      'AND (SELECT COUNT(*) FROM sync_leases WHERE task_id != ? '
+      'AND owner IS NOT NULL AND expires_at > ?) < ?',
+      [
+        owner,
+        now + ttl.inMilliseconds,
+        taskId,
+        owner,
+        now,
+        taskId,
+        now,
+        maxActive,
+      ],
+    );
+    return n == 1;
+  }
+
+  /// 续期；租约已被他人接管时返回 false（调用方须安全停止）。
+  Future<bool> renewLease(
+    int taskId,
+    String owner, {
+    required int now,
+    required Duration ttl,
+  }) async =>
+      await db.rawUpdate(
+        'UPDATE sync_leases SET expires_at = ? WHERE task_id = ? AND owner = ?',
+        [now + ttl.inMilliseconds, taskId, owner],
+      ) ==
+      1;
+
+  /// 释放（只释放自己持有的）。
+  Future<void> releaseLease(int taskId, String owner) => db.rawUpdate(
+    'UPDATE sync_leases SET owner = NULL, expires_at = 0 '
+    'WHERE task_id = ? AND owner = ?',
+    [taskId, owner],
+  );
+
+  /// 当前有效租约的持有者（没有则 null）。
+  Future<String?> leaseOwner(int taskId, int now) async {
+    final rows = await db.rawQuery(
+      'SELECT owner FROM sync_leases WHERE task_id = ? AND owner IS NOT NULL '
+      'AND expires_at > ?',
+      [taskId, now],
+    );
+    return rows.isEmpty ? null : rows.first['owner'] as String?;
+  }
+
+  // ---- 元数据（最近一次后台运行等）----
+
+  Future<String?> meta(String key) async {
+    final rows = await db.query('sync_meta', where: 'k = ?', whereArgs: [key]);
+    return rows.isEmpty ? null : rows.first['v'] as String?;
+  }
+
+  Future<void> setMeta(String key, String? value) => db.rawInsert(
+    'INSERT OR REPLACE INTO sync_meta(k, v) VALUES(?, ?)',
+    [key, value],
+  );
 }

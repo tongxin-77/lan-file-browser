@@ -3,20 +3,25 @@ import 'package:material_ui/material_ui.dart';
 import '../api/lfb_client.dart';
 import '../models/server.dart';
 import '../services/platform.dart';
+import '../services/sync_background.dart';
 import '../services/sync_controller.dart';
 import '../services/sync_db.dart';
 import '../services/sync_engine.dart';
+import '../services/sync_policy.dart';
 import '../theme.dart';
 import 'sync_add_page.dart';
 
-/// 设置 →“同步到电脑”（08 §9.1，P2：前台手动同步，仅保留模式）。
+/// 设置 →“同步到电脑”（08 §9.1，P2 前台同步 + P3 后台调度，仅保留模式）。
 class SyncPage extends StatefulWidget {
   const SyncPage({
     super.key,
     required this.server,
     required this.client,
     this.db,
+    this.controller,
     this.checkAccess = PlatformService.hasAllFilesAccess,
+    this.notificationsAllowed = PlatformService.notificationsAllowed,
+    this.batteryUnrestricted = PlatformService.isIgnoringBatteryOptimizations,
   });
 
   final SavedServer server;
@@ -24,7 +29,13 @@ class SyncPage extends StatefulWidget {
 
   /// 测试注入；默认 [SyncDb.shared]。
   final SyncDb? db;
+
+  /// App 级前台同步控制器（`foregroundSync.controller`），与自动同步共用进度；
+  /// null 时本页自建（离开页面即停止）。
+  final SyncController? controller;
   final Future<bool> Function() checkAccess;
+  final Future<bool> Function() notificationsAllowed;
+  final Future<bool> Function() batteryUnrestricted;
 
   @override
   State<SyncPage> createState() => _SyncPageState();
@@ -33,7 +44,11 @@ class SyncPage extends StatefulWidget {
 class _SyncPageState extends State<SyncPage> {
   SyncDb? _db;
   SyncController? _ctl;
+  bool _ownCtl = false;
   bool? _access;
+  bool _notifications = true;
+  bool _battery = true;
+  String? _lastBackground;
   List<SyncTask> _tasks = const [];
   Map<int, SyncCounts> _counts = const {};
   late final AppLifecycleListener _life;
@@ -41,7 +56,7 @@ class _SyncPageState extends State<SyncPage> {
   @override
   void initState() {
     super.initState();
-    // 仅前台运行：退到后台时安全停止（会话保留，下次续传）
+    // 前台运行：退到后台时安全停止（会话保留，下次续传；之后由后台周期任务接手）
     _life = AppLifecycleListener(
       onHide: () => _ctl?.stopAll(),
       onResume: _checkAccess,
@@ -50,23 +65,39 @@ class _SyncPageState extends State<SyncPage> {
   }
 
   Future<void> _init() async {
-    final db = widget.db ?? await SyncDb.shared();
+    final db = widget.db ?? widget.controller?.db ?? await SyncDb.shared();
     if (!mounted) return;
-    final ctl = SyncController(
-      db: db,
-      engine: SyncEngine(db: db, client: widget.client),
-    )..addListener(_onChange);
+    final shared = widget.controller;
+    final ctl =
+        shared ??
+        SyncController(
+          db: db,
+          engine: SyncEngine(db: db, client: widget.client),
+          network: PlatformService.networkState,
+          playback: playbackActive,
+        );
+    ctl.addListener(_onChange);
     setState(() {
       _db = db;
       _ctl = ctl;
+      _ownCtl = shared == null;
     });
     await _checkAccess();
     await _reload();
   }
 
+  /// 权限、通知、电池优化状态（从系统设置返回时也刷新）。
   Future<void> _checkAccess() async {
     final ok = await widget.checkAccess();
-    if (mounted) setState(() => _access = ok);
+    final n = await widget.notificationsAllowed();
+    final b = await widget.batteryUnrestricted();
+    if (mounted) {
+      setState(() {
+        _access = ok;
+        _notifications = n;
+        _battery = b;
+      });
+    }
   }
 
   DateTime _lastReload = DateTime(0);
@@ -87,19 +118,41 @@ class _SyncPageState extends State<SyncPage> {
     if (db == null) return;
     final tasks = await db.tasks();
     final counts = {for (final t in tasks) t.id: await db.counts(t.id)};
+    final last = await _backgroundText(db);
     if (!mounted) return;
     setState(() {
       _tasks = tasks;
       _counts = counts;
+      _lastBackground = last;
     });
+  }
+
+  /// 最近一次后台运行（时间 + 结果），用户据此判断后台是否被系统限制。
+  static Future<String> _backgroundText(SyncDb db) async {
+    final started = int.tryParse(await db.meta(BackgroundMeta.startedAt) ?? '');
+    if (started == null) return '后台还没有运行过';
+    final finished = int.tryParse(
+      await db.meta(BackgroundMeta.finishedAt) ?? '',
+    );
+    final at = _timeText(started);
+    if (finished == null || finished < started) {
+      return '上次后台同步 $at 开始，正在进行或被系统中途停止';
+    }
+    final result = await db.meta(BackgroundMeta.result) ?? '';
+    return '上次后台同步 $at：$result';
+  }
+
+  static String _timeText(int ms) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.month}月${d.day}日 ${two(d.hour)}:${two(d.minute)}';
   }
 
   @override
   void dispose() {
     _life.dispose();
-    _ctl
-      ?..removeListener(_onChange)
-      ..dispose(); // 离开页面：安全停止
+    _ctl?.removeListener(_onChange);
+    if (_ownCtl) _ctl?.dispose(); // 本页自建的：离开页面即安全停止
     super.dispose();
   }
 
@@ -113,7 +166,10 @@ class _SyncPageState extends State<SyncPage> {
             SyncAddPage(server: widget.server, client: widget.client, db: _db!),
       ),
     );
-    if (created == true) await _reload();
+    if (created == true) {
+      await refreshSyncSchedule(_db);
+      await _reload();
+    }
   }
 
   Future<void> _start(SyncTask t) async {
@@ -140,6 +196,7 @@ class _SyncPageState extends State<SyncPage> {
   Future<void> _togglePause(SyncTask t) async {
     if (!t.paused) _ctl!.stop(t.id);
     await _db!.setPaused(t.id, !t.paused, '已暂停');
+    await refreshSyncSchedule(_db);
     await _reload();
   }
 
@@ -154,6 +211,7 @@ class _SyncPageState extends State<SyncPage> {
         ),
       ),
     );
+    await refreshSyncSchedule(_db); // 可能移除了任务或改了“仅 Wi-Fi”
     await _reload();
   }
 
@@ -172,11 +230,20 @@ class _SyncPageState extends State<SyncPage> {
                 const Padding(
                   padding: EdgeInsets.fromLTRB(8, 0, 8, 12),
                   child: Text(
-                    '把手机上的文件夹上传到电脑的片库。只在这个页面打开时同步；'
-                    '手机上的文件始终保留。',
+                    '把手机上的文件夹上传到电脑的片库。App 打开时自动同步；'
+                    '在后台时约每 15 分钟同步一次（受系统限制）。手机上的文件始终保留。',
                     style: TextStyle(color: NightColors.ash, height: 1.5),
                   ),
                 ),
+                if (!_notifications)
+                  _Notice(
+                    text: '通知未开启：后台上传时看不到进度通知，也无法从通知里停止。',
+                    action: '开启通知',
+                    onTap: () async {
+                      await PlatformService.requestNotifications();
+                      await _checkAccess();
+                    },
+                  ),
                 if (_tasks.isEmpty)
                   const Padding(
                     padding: EdgeInsets.all(8),
@@ -189,8 +256,56 @@ class _SyncPageState extends State<SyncPage> {
                   icon: const Icon(Icons.create_new_folder_outlined),
                   label: const Text('添加同步文件夹'),
                 ),
+                if (_tasks.isNotEmpty) _backgroundCard(),
               ],
             ),
+    );
+  }
+
+  /// 后台同步设置引导（08 §9.7 国产 ROM）：电池优化、自启动说明、最近一次后台运行。
+  Widget _backgroundCard() {
+    const faint = TextStyle(color: NightColors.ash, fontSize: 13, height: 1.5);
+    return Card(
+      color: NightColors.pillow,
+      margin: const EdgeInsets.only(top: 16),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 8, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('后台同步'),
+            const SizedBox(height: 6),
+            Text(_lastBackground ?? '', style: faint),
+            const SizedBox(height: 6),
+            Text(
+              _battery ? '已设为不限制电池。' : '系统电池优化可能让后台同步长时间不运行，建议设为“不限制”。',
+              style: faint,
+            ),
+            const Text(
+              '小米、华为、荣耀、OPPO、vivo 等手机还需在系统设置中允许本 App '
+              '“自启动”并把耗电管理设为“允许后台运行 / 无限制”，'
+              '否则后台同步可能长期不运行。上面的时间长时间不更新，通常就是被系统限制了。',
+              style: faint,
+            ),
+            Wrap(
+              children: [
+                if (!_battery)
+                  TextButton(
+                    onPressed: () async {
+                      await PlatformService.requestIgnoreBatteryOptimizations();
+                      await _checkAccess();
+                    },
+                    child: const Text('不限制电池'),
+                  ),
+                const TextButton(
+                  onPressed: PlatformService.openAppSettings,
+                  child: Text('打开应用设置'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -294,6 +409,41 @@ class _SyncPageState extends State<SyncPage> {
   }
 }
 
+/// 页面顶部的提示条（如通知未开启，08 §9.1）。
+class _Notice extends StatelessWidget {
+  const _Notice({
+    required this.text,
+    required this.action,
+    required this.onTap,
+  });
+
+  final String text;
+  final String action;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    color: NightColors.pillow,
+    margin: const EdgeInsets.only(bottom: 12),
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            text,
+            style: const TextStyle(color: NightColors.ash, height: 1.5),
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(onPressed: onTap, child: Text(action)),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 /// 未授予全部文件访问时的引导（08 §9.1）。
 class _AccessGuide extends StatelessWidget {
   const _AccessGuide({required this.onOpen});
@@ -341,11 +491,17 @@ class SyncTaskPage extends StatefulWidget {
 
 class _SyncTaskPageState extends State<SyncTaskPage> {
   List<SyncFile>? _problems;
+  late bool _wifiOnly = widget.task.wifiOnly;
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  Future<void> _setWifiOnly(bool v) async {
+    setState(() => _wifiOnly = v);
+    await widget.db.updateTask(widget.task.id, {'wifi_only': v ? 1 : 0});
   }
 
   Future<void> _load() async {
@@ -412,6 +568,15 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
             enabled: false,
             title: Text('确认后删除'),
             subtitle: Text('以后的版本提供', style: faint),
+          ),
+          SwitchListTile(
+            title: const Text('仅 Wi-Fi'),
+            subtitle: const Text(
+              '只在不按流量计费的 Wi-Fi 下同步（手机热点不算）。电脑在局域网内，移动数据下通常连不上。',
+              style: faint,
+            ),
+            value: _wifiOnly,
+            onChanged: _setWifiOnly,
           ),
           const Divider(),
           const Padding(

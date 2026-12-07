@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 
+import 'sync_policy.dart';
+
 /// 连接失败且手机开着 VPN 时追加的提示（01 §7.1）。
 const vpnHint =
     '手机开着 VPN，可能拦截了局域网连接。请在 VPN 里打开“绕过局域网/私有网络”，'
@@ -178,6 +180,108 @@ class PlatformService {
       return [...?r?.whereType<String>()];
     } on Exception {
       return const ['/storage/emulated/0'];
+    }
+  }
+
+  // ---- 手机文件夹同步 P3：后台调度（08 §9.7） ----
+
+  /// 当前网络：有无 Wi-Fi / 有线、是否不计费；失败（非 Android）为 null。
+  static Future<NetState?> networkState() async {
+    try {
+      final m = await _channel.invokeMapMethod<String, Object?>('networkState');
+      if (m == null) return null;
+      return NetState(
+        wifi: m['wifi'] == true,
+        unmetered: m['unmetered'] == true,
+      );
+    } on Exception {
+      return null;
+    }
+  }
+
+  /// 播放页活跃状态告知原生（后台同步引擎经 `SyncBridge` 感知）。
+  static Future<void> setPlaybackActive(bool on) async {
+    try {
+      await _channel.invokeMethod<void>('setPlaybackActive', on);
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 原生侧记录的播放状态（后台引擎启动时读取）。
+  static Future<bool> isPlaybackActive() async {
+    try {
+      return await _channel.invokeMethod<bool>('isPlaybackActive') ?? false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  /// 排 WorkManager 周期任务（≥ 15 分钟，`UPDATE` 策略）；[unmetered] 为真时要求不计费网络。
+  static Future<void> scheduleSync({required bool unmetered}) async {
+    try {
+      await _channel.invokeMethod<void>('scheduleSync', {
+        'unmetered': unmetered,
+      });
+    } on Exception {
+      // 忽略：非 Android
+    }
+  }
+
+  /// 取消后台周期任务（没有同步任务时）。
+  static Future<void> cancelSync() async {
+    try {
+      await _channel.invokeMethod<void>('cancelSync');
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 通知是否可见（Android 13+ 需运行时授权 POST_NOTIFICATIONS）。
+  static Future<bool> notificationsAllowed() async {
+    try {
+      return await _channel.invokeMethod<bool>('notificationsAllowed') ?? false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  /// 申请通知权限（Android 13+ 弹系统框；更低版本或已拒绝过时打开通知设置）。
+  static Future<void> requestNotifications() async {
+    try {
+      await _channel.invokeMethod<void>('requestNotifications');
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 是否已“不限制电池”（忽略电池优化）。
+  static Future<bool> isIgnoringBatteryOptimizations() async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'isIgnoringBatteryOptimizations',
+          ) ??
+          false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  /// 请求忽略电池优化（系统确认框；失败时打开电池优化列表）。
+  static Future<void> requestIgnoreBatteryOptimizations() async {
+    try {
+      await _channel.invokeMethod<void>('requestIgnoreBatteryOptimizations');
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 打开本 App 的系统“应用详情”页（自启动 / 后台运行设置多在其中或附近）。
+  static Future<void> openAppSettings() async {
+    try {
+      await _channel.invokeMethod<void>('openAppSettings');
+    } on Exception {
+      // 忽略
     }
   }
 

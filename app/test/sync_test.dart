@@ -693,12 +693,16 @@ void main() {
     });
   });
 
-  test('sync 相关代码不含任何删除手机文件的调用（R1、P2 范围）', () {
+  test('sync 相关代码不含任何删除手机文件的调用（R1、P2–P3 范围）', () {
     final sources = [
       'lib/services/sync_db.dart',
       'lib/services/sync_scan.dart',
       'lib/services/sync_engine.dart',
       'lib/services/sync_controller.dart',
+      'lib/services/sync_lease.dart',
+      'lib/services/sync_policy.dart',
+      'lib/services/sync_background.dart',
+      'lib/services/sync_foreground.dart',
       'lib/pages/sync_page.dart',
       'lib/pages/sync_add_page.dart',
     ];
@@ -713,6 +717,21 @@ void main() {
     for (final s in sources) {
       final text = File(s).readAsStringSync();
       expect(banned.hasMatch(text), isFalse, reason: s);
+    }
+    // P3 原生侧（后台 Worker、平台通道、Application）：不得有任何文件删除 / 改名 / 写入
+    const kotlin = 'android/app/src/main/kotlin/com/lanfilebrowser/lfb_app';
+    final ktBanned = RegExp(
+      r'\.delete\(|deleteRecursively|deleteOnExit|renameTo|Files\.(delete|move)|'
+      r'FileOutputStream|RandomAccessFile|\.write(Bytes|Text)\(',
+    );
+    expect(ktBanned.hasMatch('File(p).delete()'), isTrue);
+    for (final s in [
+      '$kotlin/SyncWorker.kt',
+      '$kotlin/PlatformCommon.kt',
+      '$kotlin/LfbApplication.kt',
+    ]) {
+      final text = File(s).readAsStringSync();
+      expect(ktBanned.hasMatch(text), isFalse, reason: s);
     }
   });
 }

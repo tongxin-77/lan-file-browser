@@ -118,10 +118,12 @@ class SyncEngine {
   static const errorRetry = Duration(minutes: 30);
 
   /// 扫描一遍并上传所有已就绪的文件；[shouldStop] 为真时在块之间安全停止（会话保留可续传）。
+  /// [afterScan] 在扫描后、上传前调用（后台据此决定是否升级为前台服务）。
   Future<SyncRunResult> run(
     SyncTask task, {
     bool Function()? shouldStop,
     SyncProgress? onProgress,
+    Future<void> Function(ScanStats scan)? afterScan,
   }) async {
     bool stopped() => shouldStop?.call() ?? false;
     if (task.paused) {
@@ -144,6 +146,7 @@ class SyncEngine {
       return SyncRunResult(stop: SyncStop.task, message: e.message);
     }
     await db.retryDueErrors(task.id, _now);
+    await afterScan?.call(scan);
     var uploaded = 0;
     while (!stopped()) {
       final f = await db.nextToUpload(task.id, _now);

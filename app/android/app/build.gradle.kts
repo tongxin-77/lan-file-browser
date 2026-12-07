@@ -72,3 +72,9 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // 手机文件夹后台同步：周期任务 + 前台服务（docs/08-sync.md 9.7、9.10）。
+    // 2.10+ 的 SystemForegroundService 处理 Android 15 dataSync 超时（onTimeout → 停止 Worker）
+    implementation("androidx.work:work-runtime:2.11.2")
+}

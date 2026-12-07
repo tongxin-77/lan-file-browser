@@ -16,6 +16,7 @@ import '../services/orientation.dart';
 import '../services/platform.dart';
 import '../services/player_gestures.dart';
 import '../services/playback.dart';
+import '../services/sync_policy.dart' show playbackActive;
 import '../theme.dart';
 import '../widgets/file_tile.dart';
 import '../widgets/player_bottom_bar.dart';
@@ -135,6 +136,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     WakelockPlus.enable();
     PlatformService.acquireWifiLock();
+    // 播放时暂停手机文件夹同步的上传（08 §9.7）：本引擎直接监听，后台引擎经原生转告
+    playbackActive.value = true;
+    PlatformService.setPlaybackActive(true);
 
     final s = _player.stream;
     _subs.addAll([
@@ -531,6 +535,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _reporter.flush(_resumeAt, _duration); // 退出时上报
     WakelockPlus.disable();
     PlatformService.releaseWifiLock();
+    playbackActive.value = false; // 退出播放：恢复同步上传
+    PlatformService.setPlaybackActive(false);
     PlatformService.setBrightness(-1); // 恢复跟随系统亮度
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
