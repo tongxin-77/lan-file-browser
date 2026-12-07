@@ -58,4 +58,12 @@ CREATE TABLE sync_dirs (
 ) WITHOUT ROWID;`)
 		return err
 	}})
+	// 同一落地文件、同一内容只留一条记录：重叠的 init（客户端超时重试）或 mtime 被改后的补记录不再写出重复行，
+	// 改为复用已有记录（INSERT … ON CONFLICT DO UPDATE）。已有的重复行保留最小 id。
+	Register(Migration{Version: 503, Name: "sync_items_unique", Up: func(tx *sql.Tx) error {
+		_, err := tx.Exec(`
+DELETE FROM sync_items WHERE id NOT IN (SELECT MIN(id) FROM sync_items GROUP BY device_id, share_id, path_key, sha256);
+CREATE UNIQUE INDEX sync_items_file ON sync_items (device_id, share_id, path_key, sha256);`)
+		return err
+	}})
 }

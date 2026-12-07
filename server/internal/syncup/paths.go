@@ -1,13 +1,45 @@
 package syncup
 
 import (
+	"fmt"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"lfb/server/internal/fsx"
 )
 
-const maxPathBytes = 4096
+const (
+	maxPathBytes  = 4096 // 同 fsx：落地后的复查与浏览都要过这一限制
+	maxSegUnits   = 255  // NTFS / exFAT 单段上限（UTF-16 码元）
+	maxCandidates = 10000
+)
+
+// numberMargin 为落地重名时最长的编号后缀 " (9999)"（land 最多试到 maxCandidates-1）。
+var numberMargin = len(fmt.Sprintf(" (%d)", maxCandidates-1))
+
+// checkTarget 校验期望落地路径（设备目录 + 客户端路径）在加上编号余量后仍可落地（08 文档 5.2）：
+// 各段 UTF-16 长度 ≤ 255（文件名段另加编号余量），总长加编号余量 ≤ 4096 字节；否则 ErrBadName，
+// 避免 init 成功而 commit 选名 / 复查时才失败（500、无限重传）。
+func checkTarget(target string) error {
+	if len(target)+numberMargin > maxPathBytes {
+		return ErrBadName
+	}
+	segs := strings.Split(target, "/")
+	for i, s := range segs {
+		n := 0
+		for _, r := range s {
+			n += utf16.RuneLen(r)
+		}
+		if i == len(segs)-1 {
+			n += numberMargin
+		}
+		if n > maxSegUnits {
+			return ErrBadName
+		}
+	}
+	return nil
+}
 
 // CheckClientPath 校验客户端路径 "<手机文件夹名>/<相对路径>"（08 文档 5.2）：
 // 结构问题（空、绝对路径、空段、. 与 ..（按 / 与 \ 分段）、非法 UTF-8、过长、少于 2 段）→ ErrBadPath；

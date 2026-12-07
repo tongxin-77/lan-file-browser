@@ -62,7 +62,7 @@ const mtime = int64(1732252800123)
 // begin 建会话并上传全部内容（不 commit）。
 func begin(t *testing.T, s *Service, sh Share, dev, p string, data []byte) *Session {
 	t.Helper()
-	res, err := s.Init(InitReq{Device: dev, DeviceName: "Pixel 8", Share: sh, Path: p, Src: "/sdcard/" + p,
+	res, err := s.Init(t.Context(), InitReq{Device: dev, DeviceName: "Pixel 8", Share: sh, Path: p, Src: "/sdcard/" + p,
 		Size: int64(len(data)), SHA256: sum(data), Mtime: mtime})
 	if err != nil || res.Exists {
 		t.Fatalf("Init(%s): %+v %v", p, res, err)
@@ -252,7 +252,7 @@ func TestCommitDoesNotOverwriteFileCreatedDuringCommit(t *testing.T) {
 		}
 		return nil
 	}
-	rc, dup, err := s.Commit(sess, sh.Root)
+	rc, dup, err := s.Commit(t.Context(), sess, sh.Root)
 	if err != nil || dup {
 		t.Fatalf("Commit: %+v %v %v", rc, dup, err)
 	}
@@ -268,20 +268,31 @@ func TestCommitDoesNotOverwriteFileCreatedDuringCommit(t *testing.T) {
 }
 
 // 两个会话并发 commit 同名不同内容 → 各自不同名字，无覆盖（S12）。
+// 不同手机文件映射到同一目标路径（如内部存储与 SD 卡各有一个 Camera 文件夹）。
 func TestConcurrentCommitSameName(t *testing.T) {
 	s, _ := newSvc(t, nil)
 	sh := Share{ID: "s1", Root: t.TempDir()}
 	const n = 4
 	var sessions []*Session
 	for i := range n {
-		sessions = append(sessions, begin(t, s, sh, "dev1", "Camera/a.jpg", []byte(fmt.Sprint("content-", i))))
+		data := []byte(fmt.Sprint("content-", i))
+		res, err := s.Init(t.Context(), InitReq{Device: "dev1", DeviceName: "Pixel 8", Share: sh, Path: "Camera/a.jpg",
+			Src: fmt.Sprintf("/storage/%d/Camera/a.jpg", i), Size: int64(len(data)), SHA256: sum(data), Mtime: mtime})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, _ := s.Session("dev1", res.UploadID)
+		if _, err := s.Put(sess, sh.Root, 0, int64(len(data)), bytes.NewReader(data), nil); err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, sess)
 	}
 	var wg sync.WaitGroup
 	paths := make([]string, n)
 	errs := make([]error, n)
 	for i := range n {
 		wg.Go(func() {
-			rc, _, err := s.Commit(sessions[i], sh.Root)
+			rc, _, err := s.Commit(t.Context(), sessions[i], sh.Root)
 			paths[i], errs[i] = rc.Path, err
 		})
 	}
@@ -301,8 +312,8 @@ func TestConcurrentCommitSameName(t *testing.T) {
 	}
 }
 
-// commit 各步注入失败 → 无回执、无临时文件、无记录；改名前失败无落地文件；
-// 写记录失败时落地文件保留，再 init 补记录（S10、R2）。
+// commit 各步注入失败 → 无回执、无记录、无落地文件；改名前的失败（临时 I/O 错误）保留临时文件与会话，
+// 故障消除后重试 commit 成功；写记录失败时落地文件保留，再 init 补记录（S10、R2）。
 func TestCommitFaults(t *testing.T) {
 	for _, step := range []string{"sync", "hash", "rename", "record"} {
 		t.Run(step, func(t *testing.T) {
@@ -317,31 +328,43 @@ func TestCommitFaults(t *testing.T) {
 				}
 				return nil
 			}
-			rc, _, err := s.Commit(sess, sh.Root)
+			rc, _, err := s.Commit(t.Context(), sess, sh.Root)
 			if err == nil || rc.ItemID != 0 {
 				t.Fatalf("应失败且无回执: %+v %v", rc, err)
 			}
-			if tf := tmpFiles(t, sh.Root); len(tf) != 0 {
-				t.Errorf("临时文件残留: %v", tf)
-			}
 			if n := countItems(t, s); n != 0 {
 				t.Errorf("sync_items 有 %d 行", n)
-			}
-			if _, err := s.Session("dev1", sess.ID); !errors.Is(err, ErrNotFound) {
-				t.Errorf("会话应已删除: %v", err)
 			}
 			_, statErr := os.Stat(filepath.Join(sh.Root, "Pixel 8", "Camera", "a.jpg"))
 			if step != "record" {
 				if statErr == nil {
 					t.Fatal("失败后不应有落地文件")
 				}
+				if tf := tmpFiles(t, sh.Root); len(tf) != 1 {
+					t.Errorf("临时 I/O 失败应保留已收全的临时文件: %v", tf)
+				}
+				again, err := s.Session("dev1", sess.ID)
+				if err != nil {
+					t.Fatalf("会话应保留: %v", err)
+				}
+				s.fault = nil
+				rc, _, err := s.Commit(t.Context(), again, sh.Root)
+				if err != nil || rc.Path != "Pixel 8/Camera/a.jpg" || readFile(t, sh.Root, rc.Path) != string(data) {
+					t.Fatalf("重试 commit: %+v %v", rc, err)
+				}
 				return
+			}
+			if tf := tmpFiles(t, sh.Root); len(tf) != 0 {
+				t.Errorf("临时文件残留: %v", tf)
+			}
+			if _, err := s.Session("dev1", sess.ID); !errors.Is(err, ErrNotFound) {
+				t.Errorf("会话应已删除: %v", err)
 			}
 			if statErr != nil {
 				t.Fatal("写记录失败时落地文件应保留")
 			}
 			s.fault = nil
-			res, err := s.Init(InitReq{Device: "dev1", DeviceName: "Pixel 8", Share: sh, Path: "Camera/a.jpg",
+			res, err := s.Init(t.Context(), InitReq{Device: "dev1", DeviceName: "Pixel 8", Share: sh, Path: "Camera/a.jpg",
 				Size: int64(len(data)), SHA256: sum(data), Mtime: mtime})
 			if err != nil || !res.Exists || res.Receipt.Path != "Pixel 8/Camera/a.jpg" || res.Receipt.ItemID == 0 {
 				t.Fatalf("再 init 应补记录: %+v %v", res, err)
@@ -357,7 +380,7 @@ func TestCleanupAndResumeAfterRestart(t *testing.T) {
 	data := []byte("0123456789")
 	old := begin(t, s, sh, "dev1", "Camera/old.jpg", nil)
 	c.add(20 * time.Hour)
-	res, err := s.Init(InitReq{Device: "dev1", DeviceName: "Pixel 8", Share: sh, Path: "Camera/new.jpg",
+	res, err := s.Init(t.Context(), InitReq{Device: "dev1", DeviceName: "Pixel 8", Share: sh, Path: "Camera/new.jpg",
 		Size: int64(len(data)), SHA256: sum(data), Mtime: mtime})
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +415,7 @@ func TestCleanupAndResumeAfterRestart(t *testing.T) {
 	if _, err := s2.Put(sess, sh.Root, 4, 6, bytes.NewReader(data[4:]), nil); err != nil {
 		t.Fatal(err)
 	}
-	rc, _, err := s2.Commit(sess, sh.Root)
+	rc, _, err := s2.Commit(t.Context(), sess, sh.Root)
 	if err != nil || readFile(t, sh.Root, rc.Path) != string(data) {
 		t.Fatalf("续传后 commit: %+v %v", rc, err)
 	}

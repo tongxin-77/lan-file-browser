@@ -90,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sync/init", s.requireDevice(s.handleSyncInit))
 	mux.HandleFunc("PUT /api/sync/upload/{id}", s.requireDevice(s.handleSyncPut))
 	mux.HandleFunc("GET /api/sync/upload/{id}", s.requireDevice(s.handleSyncStatus)) // 含 HEAD
+	mux.HandleFunc("DELETE /api/sync/upload/{id}", s.requireDevice(s.handleSyncCancel))
 	mux.HandleFunc("POST /api/sync/upload/{id}/commit", s.requireDevice(s.handleSyncCommit))
 	mux.HandleFunc("POST /api/sync/verify", s.requireDevice(s.handleSyncVerify))
 	mux.HandleFunc("GET /api/sync/manifest", s.requireDevice(s.handleSyncManifest))

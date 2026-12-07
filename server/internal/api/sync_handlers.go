@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
@@ -142,7 +144,7 @@ func (s *Server) handleSyncInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := DeviceID(r.Context())
-	res, err := s.Sync.Init(syncup.InitReq{Device: dev, DeviceName: s.deviceNames()[dev], Share: syncup.Share{ID: sh.ID, Root: sh.Path},
+	res, err := s.Sync.Init(r.Context(), syncup.InitReq{Device: dev, DeviceName: s.deviceNames()[dev], Share: syncup.Share{ID: sh.ID, Root: sh.Path},
 		Path: in.Path, Src: in.Src, SHA256: in.SHA256, Size: *in.Size, Mtime: *in.Mtime})
 	if err != nil {
 		writeSyncError(w, err)
@@ -174,7 +176,12 @@ func (s *Server) syncSession(w http.ResponseWriter, r *http.Request) (*syncup.Se
 
 // PUT /api/sync/upload/{id}?offset=n，请求体为原始字节（08 文档 6.2）。
 // 每读 1 MiB 前续期读超时 30 秒（无进展 30 秒即断），不改全局 ReadTimeout。
+// 未读完请求体就返回错误时先排空剩余部分（≤ maxPutDrain），客户端才能收到错误码而不是连接被重置。
 func (s *Server) handleSyncPut(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	extend := func() { rc.SetReadDeadline(time.Now().Add(streamIdle)) }
+	body := &countingReader{r: r.Body}
+	w = &drainingWriter{ResponseWriter: w, req: r, body: body, extend: extend}
 	sess, sh := s.syncSession(w, r)
 	if sess == nil {
 		return
@@ -184,9 +191,7 @@ func (s *Server) handleSyncPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, CodeBadPath, "参数非法")
 		return
 	}
-	rc := http.NewResponseController(w)
-	extend := func() { rc.SetReadDeadline(time.Now().Add(streamIdle)) }
-	n, err := s.Sync.Put(sess, sh.Path, off, r.ContentLength, r.Body, extend)
+	n, err := s.Sync.Put(sess, sh.Path, off, r.ContentLength, body, extend)
 	if err != nil {
 		writeSyncError(w, err)
 		return
@@ -213,13 +218,89 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"offset": off, "size": sess.Size, "expiresAt": exp.Format(time.RFC3339)})
 }
 
+// maxPutDrain：PUT 提前出错时最多代为读掉的请求体剩余字节（App 每块 8 MiB，08 建议 8–32 MiB）；更大的照常断开连接。
+const maxPutDrain = 32 << 20
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// drainingWriter 在写出响应之前排空请求体未读的部分：net/http 在处理函数返回时只代为丢弃 256 KiB，
+// 更大的未读请求体会直接关连接，App 先写完整块再读响应，只会看到连接被重置（08 文档 6.2）。
+type drainingWriter struct {
+	http.ResponseWriter
+	req    *http.Request
+	body   *countingReader
+	extend func()
+	done   bool
+}
+
+func (d *drainingWriter) drain() {
+	if d.done {
+		return
+	}
+	d.done = true
+	left := d.req.ContentLength - d.body.n
+	if left <= 0 || left > maxPutDrain {
+		return
+	}
+	for left > 0 {
+		d.extend()
+		n, err := io.CopyN(io.Discard, d.body, min(left, 1<<20))
+		left -= n
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (d *drainingWriter) WriteHeader(code int) {
+	d.drain()
+	d.ResponseWriter.WriteHeader(code)
+}
+
+func (d *drainingWriter) Write(b []byte) (int, error) {
+	d.drain()
+	return d.ResponseWriter.Write(b)
+}
+
+func (d *drainingWriter) Unwrap() http.ResponseWriter { return d.ResponseWriter }
+
+// DELETE /api/sync/upload/{id}：取消会话（App 放弃该文件：被改写 / 删除 / 任务移除），删临时文件与会话。
+// 仅本设备、幂等：会话不存在 / 已过期 / 属于他设备一律 204（与成功相同）。正在 PUT / commit → 409。
+func (s *Server) handleSyncCancel(w http.ResponseWriter, r *http.Request) {
+	if !s.syncReady(w, r, false) {
+		return
+	}
+	sess, err := s.Sync.Session(DeviceID(r.Context()), r.PathValue("id"))
+	if err == nil {
+		sh := s.syncShare(w, r, sess.ShareID)
+		if sh == nil || !syncAllowed(w, sh) {
+			return
+		}
+		err = s.Sync.Cancel(sess, sh.Path)
+	}
+	if err != nil && !errors.Is(err, syncup.ErrNotFound) {
+		writeSyncError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // POST /api/sync/upload/{id}/commit（08 文档 6.4、7.1）
 func (s *Server) handleSyncCommit(w http.ResponseWriter, r *http.Request) {
 	sess, sh := s.syncSession(w, r)
 	if sess == nil {
 		return
 	}
-	rc, dup, err := s.Sync.Commit(sess, sh.Path)
+	rc, dup, err := s.Sync.Commit(r.Context(), sess, sh.Path)
 	if err != nil {
 		writeSyncError(w, err)
 		return
@@ -248,8 +329,10 @@ func (s *Server) handleSyncVerify(w http.ResponseWriter, r *http.Request) {
 	ok := len(in.Items) >= 1 && len(in.Items) <= maxVerifyItems
 	var total int64
 	for _, it := range in.Items {
-		ok = ok && it.Size >= 0 && validSHA256(it.SHA256)
-		total += it.Size
+		ok = ok && it.Size >= 0 && it.Size <= math.MaxInt64-total && validSHA256(it.SHA256) // 防溢出绕过合计上限
+		if ok {
+			total += it.Size
+		}
 	}
 	if !ok || (len(in.Items) > 1 && total > maxVerifyBytes) {
 		writeError(w, CodeBadPath, "参数非法")
@@ -259,7 +342,7 @@ func (s *Server) handleSyncVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := DeviceID(r.Context())
-	writeJSON(w, map[string]any{"items": s.Sync.Verify(dev, syncup.Share{ID: sh.ID, Root: sh.Path}, in.Items)})
+	writeJSON(w, map[string]any{"items": s.Sync.Verify(r.Context(), dev, syncup.Share{ID: sh.ID, Root: sh.Path}, in.Items)})
 }
 
 // GET /api/sync/manifest?share=&src=&after=&limit=（08 文档 6.6）

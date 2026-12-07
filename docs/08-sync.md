@@ -68,7 +68,7 @@ sequenceDiagram
 | # | 规则 | 可测试的判定 |
 | ---- | ---- | ---- |
 | R1 | **单向、不传播删除**：电脑上删除/移走落地文件不删除手机文件；手机上删除文件不删除电脑文件；同步接口**没有任何删除或覆盖能力** | 服务端同步路由中不存在删除/覆盖已有文件的代码路径；手机删除文件后服务端记录与文件不变 |
-| R2 | **commit 成功条件**（全部满足才返回回执，任一步失败返回错误并删除临时文件）：① 临时文件 `.lfb-upload-<随机>` 已写完；② `fsync`；③ 重新**全量**读取临时文件计算 sha256，与客户端声明一致；④ 大小与声明一致；⑤ 不覆盖地原子改名到最终名（重名加 ` (1)`…；同名且同 sha256 视为已存在，不再落地第二份）；⑥ 写入 `sync_items` 成功 | 每一步注入失败，均无回执、无落地文件、无临时文件残留、无 `sync_items` 行 |
+| R2 | **commit 成功条件**（全部满足才返回回执，任一步失败返回错误、不落地）：① 临时文件 `.lfb-upload-<随机>` 已写完；② `fsync`；③ 重新**全量**读取临时文件计算 sha256，与客户端声明一致；④ 大小与声明一致；⑤ 不覆盖地原子改名到最终名（重名加 ` (1)`…；同名且同 sha256 视为已存在，不再落地第二份）；⑥ 写入 `sync_items` 成功。③④ 不一致 → 删除临时文件与会话；②③⑤ 的临时 I/O 错误（读失败、共享冲突、客户端断开）→ 保留已收全的临时文件与会话，App 稍后重试 commit | 每一步注入失败，均无回执、无落地文件、无 `sync_items` 行；内容不一致时无临时文件残留；临时 I/O 失败时会话保留、故障消除后重试 commit 成功 |
 | R3 | **删除前确认（每文件、每次删除前都做，不可跳过、不可缓存）**：手机调用 `/api/sync/verify`；服务端按 `sync_items` 找到落地文件，在磁盘上**重新全量读取**计算 sha256，与记录的 sha256、手机本地 sha256 三者一致且大小一致才返回 `ok`；文件被移走 / 改名 / 修改 / 片库离线 / 无记录 → 非 `ok`，手机不删并提示。请求中的 `sha256` / `size` 用的是 R4 **当场重算**的本地值；响应不回传哈希，`ok` 即表示电脑磁盘上的内容与之一致 | 服务端不得用缓存或 mtime 短路；App 唯一的删除函数（`sync_delete.dart` 的 `deleteSyncedFile`）在函数内部当场调用 verify（单条请求、结果 `itemId` 须与请求一致），不接受调用方传入的结果，也不缓存 |
 | R4 | **删除前本地复核**：删除当刻本地文件的 size、mtime 与计算 sha256 时一致，**并对本地文件重新全量计算 sha256，必须等于上传时的 sha256**（防同大小、同 mtime 但内容被改）；重算后再比一次 size、mtime；verify 之后再比一次。size / mtime 不一致 → 不删，回到 `observing`（重新观察、重算哈希后作为新内容重新上传）；size / mtime 一致但哈希不同 → 不删、该任务熔断、回到 `observing` 且该文件永不删除（`no_delete`） | 在 verify 前 / 后修改本地文件 → 不删除、状态 `observing`；同大小同 mtime 改内容 → 不删除、熔断、不发 verify |
 | R5 | **稳定性门槛**：文件最后修改超过 N 秒（默认 60 秒）且两次扫描（间隔 ≥ N 秒）大小、mtime 都不变才入队（防正在录制 / 下载） | 正在增长的文件不入队 |
@@ -112,6 +112,7 @@ sequenceDiagram
 | ---- | ---- |
 | 空、以 `/` 或 `\` 开头、含空段，或任一段（按 `/` 与 `\` 分）为 `.`、`..`；非法 UTF-8；总长 > 4096 字节；少于 2 段（必须是“文件夹名/文件”） | `400 BAD_PATH`（穿越、绝对路径、逃出前缀的尝试都在此） |
 | 任一段（按 `/` 分）含 `\`，或不过 `fsx.ValidRel`（`: < > " \| ? *`、控制字符、设备名、尾点 / 尾空格、> 255 字符），或以 `.` 开头，或命中“始终隐藏”名单（03 §2.4，含 `.lfb-upload-*`） | `400 BAD_NAME`（Windows 不支持或落地后不可见的文件名；App 把文件留在手机上不删，提示“电脑不支持的文件名”） |
+| 期望落地路径（设备目录 + 客户端路径）加上最长编号余量 ` (9999)`（7 字节，7.1 重名最多试到 9999）后：文件名段 UTF-16 长度 > 255，或其他任一段 UTF-16 长度 > 255（表情等补充平面字符占 2），或总长 > 4096 字节（init 第 1 步，`syncup.checkTarget`） | `400 BAD_NAME`（同上）。**选定：拒绝，不截断主文件名**——否则 init 成功、commit 选名或落地复查时才失败（`500`、无限重传）。因此文件名最多 248 个 BMP 字符，即使目标处没有重名 |
 
 写入时（建目录、建临时文件、改名）路径上任一已存在的段是符号链接 / 目录联接 → `404 NOT_FOUND`：同步只写真实目录，不跟随任何链接（比读取的 03 §2.3 更严）。
 
@@ -137,17 +138,18 @@ sequenceDiagram
 | `path` | 客户端路径 `<手机文件夹名>/<相对路径>`（5.2）；服务端拼上设备目录得到期望落地路径（如 `小米 14/Camera/2026/IMG_0001.jpg`），实际可能因重名变为 `… (1).jpg` |
 | `src` | 手机上的源路径，仅用于记录与对账（manifest），服务端不解析（≤ 4096 字节） |
 | `size` | ≥ 0；0 字节文件 init 后直接 commit |
+| `mtime` | 越界时钳到 1980-01-02 至 2107-12-30（UTC）：FAT 不接受此范围外的时间，过大的值在 NTFS 上换算 `UnixNano` 溢出 |
 
 处理顺序：
 
-1. 检查（见通用）。
-2. 取本设备在该片库的设备目录（`sync_dirs`），没有则按 5.2 生成并记录。
+1. 检查（见通用）；取本设备在该片库的设备目录（`sync_dirs`），没有则按 5.2 生成并记录；期望落地路径加编号余量后超长 → `400 BAD_NAME`（5.2）。
+2. **清理被弃会话**：本设备、同片库、同期望路径、**同 `src`** 但 `size` 或 `sha256` 不同的会话（含已过期的）——同一个手机文件已变成新内容，App 必然已丢弃旧 `uploadId`——先删临时文件、删掉或已不在才删行；正在 PUT / commit 的跳过。`src` 不同的不动（两个同名手机文件夹会映射到同一期望路径，可能都在上传）。
 3. **秒传**：本设备在该片库存在 `sync_items` 记录，其 `sha256`、`size` 与请求一致，且落地文件存在、大小一致、mtime 与记录一致（廉价检查，不读内容）→ 返回 `200 {"exists":true,"receipt":{…}}`。不新增记录（源路径不同也复用同一落地文件，回执中 `path` 为该记录的落地路径）。
-4. 期望路径上已有同名文件且大小一致 → 全量计算其 sha256，一致 → 补写一条 `sync_items`，返回 `exists`（电脑上原本就有同内容同名文件）。
-5. 本设备有同 `path`、同 `size`、同 `sha256`、未过期的会话 → 复用，返回其 `uploadId` 与当前偏移（App 重装 / 本地状态丢失后可续传）。
+4. 本设备有同 `path`、同 `size`、同 `sha256`、未过期的会话 → 复用，返回其 `uploadId` 与当前偏移（App 重装 / 本地状态丢失后可续传）。先于第 5 步，避免客户端超时重试时反复全量读盘。
+5. 期望路径上已有同名文件且大小一致 → 全量计算其 sha256（客户端断开即中止，不建会话），一致 → 补写 `sync_items`（同一落地路径、同一 sha256 已有记录时复用并更新其 mtime，不产生重复行，7.5 迁移 503），返回 `exists`（电脑上原本就有同内容同名文件）。
 6. 空间预检（7.4），不足 `507 INSUFFICIENT_STORAGE`。
 7. 会话数检查：本设备未过期会话 ≥ 4 → `429 TOO_MANY_UPLOADS`。
-8. 先写 `sync_uploads` 行（含临时文件名），再在目标目录（`root.MkdirAll` 逐级创建）下 `root.OpenFile(.lfb-upload-<随机>, O_CREATE|O_EXCL)` 建空文件。返回 `200 {"exists":false,"uploadId":"<随机 128 位 base64url>","offset":0}`。
+8. 先写 `sync_uploads` 行（含临时文件名），再在目标目录（`root.MkdirAll` 逐级创建）下 `root.OpenFile(.lfb-upload-<随机>, O_CREATE|O_EXCL)` 建空文件；建文件期间占住该会话（同 PUT / commit 的进行中标记），过期清理与并发 init 不会把这一行当作“临时文件已不在”删掉。返回 `200 {"exists":false,"uploadId":"<随机 128 位 base64url>","offset":0}`。
 
 ### 6.2 PUT /api/sync/upload/{id}?offset=n
 
@@ -161,6 +163,8 @@ sequenceDiagram
 | 空间不足（7.4） | `507 INSUFFICIENT_STORAGE` |
 | 写入中断（客户端断开、读超时） | 已写入部分保留（作为下次续传起点），不返回成功（连接仍在时为 `409 OFFSET_MISMATCH` 附当前已收字节） |
 | 成功 | `200 {"offset":<新的已收字节>}` |
+
+- 未读完请求体就返回错误（上表的 `409` / `400` / `507`，以及会话或片库的 `404` / `403` / `503`）时，服务端先读掉请求体剩余部分再写响应，App（先写完整块再读响应）能收到 JSON 错误码；剩余部分 > 32 MiB 时不排空，连接照常被关闭（net/http 只代为丢弃 256 KiB）。App 每块不应超过 32 MiB。
 
 - 每读 1 MiB 前用 `http.ResponseController.SetReadDeadline(now+30s)` 续期（“无进展 30 秒即断”）；服务器全局 `ReadTimeout` 30 s 不变（05 §3.3、07 §3）。
 - 已收字节 = 临时文件当前实际大小（每次 PUT 结束时同步写回 `sync_uploads.received`，并刷新 `updated_at`）。断电后临时文件尾部可能是脏数据，由 commit 的全量 sha256 兜底（R2③）。
@@ -177,12 +181,29 @@ sequenceDiagram
 | 情况 | 响应 | 临时文件 / 会话 |
 | ---- | ---- | ---- |
 | 成功 | `200 {"receipt":{"itemId":123,"path":"小米 14/Camera/2026/IMG_0001 (1).jpg","size":…,"sha256":"…","mtime":…},"duplicate":false}` | 删除会话 |
-| 目标处已有同名同内容文件 | `200`，`duplicate: true`，回执指向已有文件 | 删除临时文件与会话 |
+| 目标处已有同名同内容文件 | `200`，`duplicate: true`，回执指向已有文件（同一落地路径、同一 sha256 已有记录时复用该 `itemId`） | 删除临时文件与会话；临时文件删不掉（被占用）时保留会话行，交给过期清理 |
 | 已收字节 < size | `409 OFFSET_MISMATCH` + `offset` | 保留，可续传 |
-| 大小或 sha256 与声明不一致 | `422 CHECKSUM_MISMATCH` | **删除临时文件与会话**，App 从头 init |
-| 空间不足 / IO 错误 / 离线 | `507` / `500 INTERNAL` / `503 SHARE_OFFLINE` | 删除临时文件与会话 |
+| 同一会话已有进行中的 PUT / commit | `409 OFFSET_MISMATCH` + `offset` | 保留 |
+| 大小或 sha256 与声明不一致 | `422 CHECKSUM_MISMATCH` | **删除临时文件与会话**（先删文件，删掉才删行），App 从头 init |
+| 上传期间目标路径某段被换成链接 / 联接 | `404 NOT_FOUND` | 删除临时文件与会话 |
+| 落地前的临时 I/O 错误（fsync / 读取失败、共享冲突、改名重试后仍被占用、客户端断开） / 离线 | `500 INTERNAL` / `503 SHARE_OFFLINE` | **保留**已收全的临时文件与会话：App 稍后（退避后）先 `GET` 确认 `offset = size`，再重试 commit；24 小时无活动则过期清理 |
+| 落地后复查 / 写 `sync_items` 失败 | `500 INTERNAL` | 删除会话，落地文件保留（7.1）；App 重新 init 命中第 5 步补记录 |
+
+- 设置手机 mtime（`Chtimes`）失败不致命（FAT 拒绝的时间等）：照常落地，回执 `mtime` 为落地后实际读到的值。
 
 同一会话重复 commit（上次响应丢失）：会话已删除 → `404`；App 改为重新 init，会命中 6.1 第 3 步秒传得到回执。
+
+### 6.4a DELETE /api/sync/upload/{id}
+
+取消上传会话：App 放弃该文件时（本地文件被改写 / 删除、任务被移除、改为从头上传）调用，释放会话名额（7.3）与空间预检中的占用（7.4）。无请求体。
+
+| 情况 | 响应 |
+| ---- | ---- |
+| 成功：删除临时文件，删掉或已不在才删会话行 | `204` |
+| 会话不存在 / 已过期 / 属于其他设备 | `204`（幂等；与成功相同，不泄露他设备的会话） |
+| 片库不可见 / 是加密片库、离线、无 `upload` 权限 | `404` / `503` / `403`（同通用检查顺序） |
+| 同一会话正在 PUT / commit | `409 OFFSET_MISMATCH` + `offset`，稍后重试 |
+| 临时文件删不掉（被占用等） | `500 INTERNAL`，会话行保留，交给过期清理；App 可不重试 |
 
 ### 6.5 POST /api/sync/verify
 
@@ -193,7 +214,10 @@ sequenceDiagram
 ```
 
 - `items` 1–100 条；多条时 `size` 合计 ≤ 2 GiB（单条不限），否则 `400 BAD_PATH`（`size` 为负、`sha256` 格式不符同样）。App 按此分批。
-- 对每条：查本设备、本片库的 `sync_items`（无记录 → `unknown`）→ 请求的 `size` / `sha256` 与记录不同 → `mismatch`（不读文件）→ 经 `fsx` 三层校验打开落地文件（不受 `showHidden` 影响；不存在、链接逃逸、始终隐藏 → `missing`）→ `Stat` 大小 → **全量读取**计算 sha256 → 与记录、请求三方比较。
+- `items` 逐条检查 `size`：为负，或大于 `MaxInt64 − 已累计`（防溢出绕过合计上限）→ `400 BAD_PATH`。
+- 对每条：查本设备、本片库的 `sync_items`（无记录 → `unknown`）→ 请求的 `size` / `sha256` 与记录不同 → `mismatch`（不读文件）→ 经 `fsx` 三层校验打开落地文件（不受 `showHidden` 影响）→ `Stat` 大小 → **全量读取**计算 sha256 → 与记录、请求三方比较。
+- 打开失败时（`fsx` 把共享冲突、拒绝访问等也折叠为 `NOT_FOUND`）在 `os.Root` 内逐段 `Lstat` 区分：某段不存在、是符号链接 / 目录联接（含链接逃逸）或始终隐藏 → `missing`；各段都在（被其他程序独占、无权限等）→ `error`。
+- 客户端断开 / 超时（请求 context 取消）：排队等待与读取中都会中止，该条为 `error`（不是 `mismatch` / `missing`）。
 - 服务端**不得**缓存 verify 结果，**不得**用 mtime/大小相同跳过读取。
 
 响应 `200`：
@@ -209,7 +233,7 @@ sequenceDiagram
 | `missing` | 落地文件不存在（被删除 / 移走 / 改名） | 不删，`kept`，提示“电脑上的文件已被移走或删除”；**不自动重传**（否则用户在电脑上删不掉），列表中给“重新上传” |
 | `unknown` | 本设备无此记录 | 不删，`kept`，计入对账异常 |
 | `offline` | 处理中片库离线 | 不删，状态不变，稍后重试 |
-| `error` | 读取出错 | 不删，状态不变，稍后重试 |
+| `error` | 读取出错（含落地文件被其他程序占用、无权限、请求中断） | 不删，状态不变，稍后重试 |
 
 请求级错误（`404`/`403`/`503` 等）时整批不删。
 
@@ -241,13 +265,16 @@ flowchart TD
     B -- 否 --> E1[409 OFFSET_MISMATCH 保留会话]
     B -- 是 --> C[打开临时文件 Sync 关闭]
     C --> D[重新全量读取算 sha256, Stat 大小]
+    C -- I/O 错误 --> E4[保留临时文件+会话, 500, 可重试 commit]
+    D -- I/O 错误 / 客户端断开 --> E4
     D -- 不一致 --> E2[删临时文件+会话, 422]
-    D -- 一致 --> F[Chtimes 设为手机 mtime]
+    D -- 一致 --> F[Chtimes 设为手机 mtime, 失败不致命]
     F --> F2[目标路径各段不是链接/联接]
     F2 --> G[进程内锁: 按序号选候选名]
     G -- 同名同内容 --> H[删临时文件, 回执指向已有文件 duplicate]
     G -- 候选名不存在 --> I[RenameNoReplace 不覆盖改名 → 落地]
     I -- 目标已被抢先创建 --> G
+    I -- 占用重试约 1 秒仍失败 --> E4
     I --> J[OpenFinal 复查落地文件在片库内]
     J --> K[事务: 写 sync_items + 删 sync_uploads]
     K -- 失败 --> E3[保留落地文件, 返回 500, 不给回执]
@@ -256,12 +283,13 @@ flowchart TD
 
 | 要点 | 说明 |
 | ---- | ---- |
-| 哈希 | 全量 sha256（不用 06 的快速指纹）；读取用 1 MiB 块；全局串行（`hashMu`）。**未**降为 06 的后台 IO 优先级（`backgroundIO` 未导出，本期不做） |
-| 重名 | 复用整理的序号规则（` (1)`、` (2)`…，`organize.Numbered` 为 `numbered` 的导出包装，不改其行为）；选名逻辑在 `syncup.land`，同名比较用**全量 sha256**（同名同大小才读） |
-| 不覆盖（最终方案） | Go 的 `Rename`（含 `Root.Rename`，Go 1.25/1.26 源码 `internal/syscall/windows.Renameat` 用 `FILE_RENAME_REPLACE_IF_EXISTS`）在 Windows 上**目标存在时会覆盖**，不能用于落地。`Root.Link`（硬链接，目标存在即失败）在 FAT / exFAT 上不可用，也未采用。实现：`syncup.RenameNoReplace` —— 经 `os.Root` 打开目标目录句柄，`NtCreateFile` 以该句柄为 `RootDirectory` 打开临时文件（`DELETE`、`FILE_OPEN_REPARSE_POINT`），再 `NtSetInformationFile(FileRenameInformation, ReplaceIfExists = FALSE, RootDirectory = 目录句柄)`：由文件系统原子判定目标是否存在（含仅大小写不同），存在则返回 `ERROR_ALREADY_EXISTS`，绝不覆盖；不依赖硬链接，FAT / exFAT 同样适用；名称均为单段且不出目录句柄。外部程序在选名后抢先创建同名文件时，改名失败并换下一个候选名。另有进程内锁（`landMu`，同步内部全局一把，与整理不共用：整理用自己的 `copyMu`，`/api/upload` 未实现）串行选名 + 改名，避免同进程两个会话选中同名后互相改到 ` (2)` 之外的冲突。“拒绝访问”时重试约 1 秒（同 `config.Save`）。测试：`TestRenameNoReplace`、`TestCommitDoesNotOverwriteFileCreatedDuringCommit`、`TestConcurrentCommitSameName`（`internal/syncup`）、`TestSyncNameConflicts`（`internal/api`） |
+| 哈希 | 全量 sha256（不用 06 的快速指纹）；读取用 1 MiB 块；全局串行（容量 1 的信号量 `hashSem`，init 第 5 步、commit、verify 共用）。排队与读取都感知请求 context：客户端断开 / 超时后在一个块内放弃，不再占住队列拖慢其他设备。**未**降为 06 的后台 IO 优先级（`backgroundIO` 未导出，本期不做） |
+| 重名 | 复用整理的序号规则（` (1)`、` (2)`…，`organize.Numbered` 为 `numbered` 的导出包装，不改其行为），最多试到 ` (9999)`（init 时已按此余量校验长度，5.2）；选名逻辑在 `syncup.land`，同名比较用**全量 sha256**（同名同大小才读，经 `fsx.OpenFinal` 打开候选文件）；比较中客户端断开则中止（不会因此落地为下一个序号） |
+| 不覆盖（最终方案） | Go 的 `Rename`（含 `Root.Rename`，Go 1.25/1.26 源码 `internal/syscall/windows.Renameat` 用 `FILE_RENAME_REPLACE_IF_EXISTS`）在 Windows 上**目标存在时会覆盖**，不能用于落地。`Root.Link`（硬链接，目标存在即失败）在 FAT / exFAT 上不可用，也未采用。实现：`syncup.RenameNoReplace` —— 经 `os.Root` 打开目标目录句柄，`NtCreateFile` 以该句柄为 `RootDirectory` 打开临时文件（`DELETE`、`FILE_OPEN_REPARSE_POINT`），再 `NtSetInformationFile(FileRenameInformation, ReplaceIfExists = FALSE, RootDirectory = 目录句柄)`：由文件系统原子判定目标是否存在（含仅大小写不同），存在则返回 `ERROR_ALREADY_EXISTS`，绝不覆盖；不依赖硬链接，FAT / exFAT 同样适用；名称均为单段且不出目录句柄。外部程序在选名后抢先创建同名文件时，改名失败并换下一个候选名。另有进程内锁（`landMu`，同步内部全局一把，与整理不共用：整理用自己的 `copyMu`，`/api/upload` 未实现）串行选名 + 改名，避免同进程两个会话选中同名后互相改到 ` (2)` 之外的冲突。“拒绝访问”、`ERROR_SHARING_VIOLATION`（杀软 / 网盘 / 索引以不共享删除方式打开临时文件）、`ERROR_LOCK_VIOLATION` 时重试约 1 秒（50 ms × 20，同 `config.Save`），仍失败则 commit `500` 并保留会话（6.4）。测试：`TestRenameNoReplaceRetriesSharingViolation`、`TestRenameNoReplace`、`TestCommitDoesNotOverwriteFileCreatedDuringCommit`、`TestConcurrentCommitSameName`（`internal/syncup`）、`TestSyncNameConflicts`（`internal/api`） |
 | 落地后复查 | `fsx.OpenFinal` 打开落地文件，最终路径在片库内、是普通文件且大小一致，否则视为失败（不给回执，不删除已落地文件——它已是片库里的普通文件） |
-| 记录的 mtime | 落地后实际读到的 mtime（NTFS 上等于手机 mtime；FAT 精度 2 秒），供秒传的廉价检查比较 |
-| sync_items 写失败 | 落地文件保留（不删除任何片库文件，R6），返回 `500`；App 重试 init 时命中 6.1 第 4 步，补写记录 |
+| 记录的 mtime | 落地后实际读到的 mtime（NTFS 上等于手机 mtime；FAT 精度 2 秒；`Chtimes` 失败时为落地时间），供秒传的廉价检查比较 |
+| 落地前失败 | 只有内容不一致（`422`）与目标路径变成链接（`404`）丢弃临时文件与会话；其余（fsync / 读取 / 改名的 I/O 错误、客户端断开）保留已收全的临时文件与会话，避免整文件重传 |
+| sync_items 写失败 | 落地文件保留（不删除任何片库文件，R6），返回 `500`；App 重试 init 时命中 6.1 第 5 步，补写记录 |
 | 目录 fsync | Windows 不支持对目录 fsync；改名的持久性依赖 NTFS 日志，已知限制（第 14 节） |
 
 ### 7.2 会话持久化与清理
@@ -269,9 +297,11 @@ flowchart TD
 | 项 | 设计 |
 | ---- | ---- |
 | 持久化 | `sync_uploads` 记录会话（7.5），服务端重启后可续传 |
-| 先记后建 | 先写会话行再建临时文件，保证不会出现“无记录的临时文件” |
+| 先记后建 | 先写会话行再建临时文件，保证不会出现“无记录的临时文件”；建文件期间会话标记为进行中，且创建后 1 分钟内（`createGrace`）清理与查询不因“临时文件不在”删行 |
+| 先删文件后删行 | 所有删会话的路径（过期清理、commit 内容不一致 / duplicate、init 清理被弃会话、取消接口 6.4a）都先删临时文件，删掉或已不在才删行；删不掉（被占用）则保留行，交给下次过期清理重试 |
+| 被弃会话 | init 时清理同一手机文件（同 `src`、同期望路径）内容已变的旧会话（6.1 第 2 步）；其他放弃场景由 App 调用取消接口（6.4a），否则 24 小时后过期 |
 | 过期 | 24 小时无 PUT / HEAD / GET 活动 → 删除临时文件与会话行；后台每小时检查一次，启动时检查一次 |
-| 启动清理 | 与每小时检查相同（`syncup.Service.Cleanup`）：按 `sync_uploads` 逐条检查，已过期的删临时文件与行；临时文件不存在的删行；**未过期且临时文件仍在的（可续传）一律不动**；正在 PUT / commit 的跳过。**不扫描整个片库**——同步自身先记后建、先删文件后删行，不会产生孤儿临时文件 |
+| 启动清理 | 与每小时检查相同（`syncup.Service.Cleanup`）：按 `sync_uploads` 逐条检查，已过期的删临时文件与行；临时文件不存在的删行；**未过期且临时文件仍在的（可续传）一律不动**；正在 PUT / commit / 建文件的跳过；占住会话后**重读** `updated_at` 再判断是否过期（快照之后可能被续期）。片库已不在配置中时不打开任何目录，直接删行。**不扫描整个片库**——同步自身先记后建、先删文件后删行，不会产生孤儿临时文件 |
 | 与 03 §4.9 的关系 | 两者共用前缀 `.lfb-upload-`。03 §4.9 已改为：普通上传的启动清理只删**不在 `sync_uploads.tmp_path` 中**的孤儿 `.lfb-upload-*`，在表中的归同步的过期清理管 |
 | 片库变化 | 片库已从配置中删除：清理时立即删行（不知道路径，不删文件）；片库离线：过期的只删行，未过期的保留；路径变更：新路径下临时文件不在 → 删行（旧路径上的临时文件不处理） |
 
@@ -281,7 +311,7 @@ flowchart TD
 | ---- | ---- |
 | 每设备未过期会话 | 4（超出 `429 TOO_MANY_UPLOADS`） |
 | 每会话进行中的 PUT | 1 |
-| commit 与 verify 的全量读取 | 全局串行队列（1 个），与播放争抢磁盘时排在后面；verify 请求在队列中等待不算超时 |
+| init（第 5 步）、commit 与 verify 的全量读取 | 全局串行队列（1 个），与播放争抢磁盘时排在后面；verify 请求在队列中等待不算超时，但客户端断开 / 超时后立即退出队列或停止读取 |
 
 ### 7.4 空间预检
 
@@ -291,7 +321,7 @@ flowchart TD
 
 ### 7.5 数据（SQLite，号段 500–599）
 
-`server/internal/store/migrations_sync.go`；号段 500–599 已写入 CLAUDE.md“数据存储”与 `store/migrations.go` 注释。
+`server/internal/store/migrations_sync.go`（500–503）；号段 500–599 已写入 CLAUDE.md“数据存储”与 `store/migrations.go` 注释。
 
 迁移 500 `sync_uploads`：
 
@@ -317,7 +347,7 @@ flowchart TD
 | `size` / `sha256` / `mtime` | 落地文件的大小、sha256、落地后读到的 mtime（7.1） |
 | `created_at` | Unix 毫秒 |
 
-索引：`(device_id, share_id, sha256)`（秒传）、`(device_id, share_id, id)`（manifest 分页）。记录不随落地文件被删而清理（同 06“不重复整理”的做法）；落地文件是否还在以 verify 为准。设备被吊销后记录保留，无害。
+索引：`(device_id, share_id, sha256)`（秒传）、`(device_id, share_id, id)`（manifest 分页）。迁移 503 `sync_items_unique`：唯一索引 `(device_id, share_id, path_key, sha256)`——同一落地文件、同一内容只有一条记录，写记录用 `INSERT … ON CONFLICT DO UPDATE SET mtime = excluded.mtime RETURNING id` 复用已有行（重叠的 init、mtime 被改后的补记录、commit duplicate 不再写出重复行）；迁移时已有的重复行只保留最小 `id`（被删 `itemId` 的 verify 为 `unknown`，App 按 6.5 不删，安全方向）。记录不随落地文件被删而清理（同 06“不重复整理”的做法）；落地文件是否还在以 verify 为准。设备被吊销后记录保留，无害。
 
 迁移 502 `sync_dirs`（设备目录，5.2）：
 
@@ -561,7 +591,7 @@ stateDiagram-v2
 | S7 | PUT `offset` 错位 → `409 OFFSET_MISMATCH` 且附正确 `offset`，文件字节不变；未收全 commit → `409`；续传后 commit 成功；重复 commit `404`、重新 init 秒传 | 6.2、6.4 | `TestSyncOffsets` |
 | S8 | PUT 超出声明大小 / 空块 / 负偏移 → `400`，不写入 | 6.2 | `TestSyncOffsets` |
 | S9 | 声明 sha256 与内容不符 → `422`，无落地文件、无临时文件、无记录、会话删除 | R2 | `TestSyncChecksumMismatch` |
-| S10 | commit 各步注入失败（Sync、读取、改名、写记录）→ 无回执、无临时文件、无记录；写记录失败时落地文件保留且再 init 能补记录 | R2、7.1 | `TestCommitFaults` |
+| S10 | commit 各步注入失败（Sync、读取、改名、写记录）→ 无回执、无记录；Sync / 读取 / 改名失败保留临时文件与会话、故障消除后重试 commit 成功；写记录失败时落地文件保留且再 init 能补记录 | R2、7.1 | `TestCommitFaults` |
 | S11 | 目标已有同名不同内容文件 → 落地为 ` (1)`，原文件字节与 mtime 不变；同名同内容 → `duplicate`，不产生第二份；init 时已有同名同内容 → `exists` 并补记录 | R6 | `TestSyncNameConflicts` |
 | S12 | 多个会话并发 commit 同名 → 各自得到不同名字，无覆盖；选名后外部程序抢先写入同名文件 → 不覆盖，落地为下一个序号；`RenameNoReplace` 目标已存在（含仅大小写不同）→ `ErrExist`，目标与临时文件都不变 | 7.1 | `TestConcurrentCommitSameName`、`TestCommitDoesNotOverwriteFileCreatedDuringCommit`、`TestRenameNoReplace` |
 | S13 | 秒传：同设备同片库同 sha256（路径不同也复用）→ `exists`；他设备不复用；落地文件被删后不再秒传 | 6.1 | `TestSyncInstant` |
@@ -576,6 +606,18 @@ stateDiagram-v2
 | S22 | 错误 `message` 不含真实路径；日志无 token | 7.6 | `TestSyncNoLeaks` |
 | S23 | 落地文件 mtime 等于手机 mtime | 7.1 | `TestSyncUploadFlow` |
 | S24 | 强制前缀：落地路径 = 设备目录 + 客户端路径；客户端路径含 `..`、绝对路径、试图逃出前缀 → `400`；设备目录首次生成后固定（设备改名不影响），同片库内他设备同名加 ` (1)` | 5.2 | `TestSyncInitBadPaths`、`TestSyncOtherDevice`、`TestDeviceDirFixedAndUnique`、`TestDirName` |
+| S25 | 同一手机文件连续改写后 init（旧 `uploadId` 被丢弃）→ 不 `429`，旧会话的临时文件删除、不计入空间预检；不同 `src` 映射到同一路径的会话不受影响 | 6.1、7.2 | `TestSyncInitDropsAbandonedSessions`、`TestConcurrentCommitSameName` |
+| S26 | 取消会话 `DELETE`：删临时文件与会话、释放名额；他设备 / 不存在 / 重复取消 → `204` 且不影响他人会话；`?t=` → `401` | 6.4a | `TestSyncCancel` |
+| S27 | PUT 提前出错（偏移不一致、会话不存在）时 8 MiB 请求体被排空：原始 TCP 客户端先写完整块再读，收到 `409` + `offset` / `404`，同一连接可继续使用 | 6.2 | `TestSyncPutEarlyErrorDrainsBody` |
+| S28 | 内容不一致或 duplicate 时临时文件被占用删不掉 → 会话行保留，过期清理后删除；不留孤儿 | 7.2 | `TestCommitChecksumKeepsRowWhenTmpLocked`、`TestCommitDupKeepsRowWhenTmpLocked` |
+| S29 | verify：落地文件被以不共享方式独占打开 → `error`（不是 `missing`）；释放后 `ok`；文件或目录被删 → `missing`；请求 context 已取消 → `error` | 6.5 | `TestVerifyLockedFileIsError`、`TestVerifyCanceledIsError` |
+| S30 | `Chtimes` 注入失败 → commit 成功、回执 mtime 为实际值；越界 mtime（`MaxInt64`、负数等）钳到 1980–2107 后 commit 成功 | 6.1、6.4 | `TestCommitChtimesFailureNotFatal`、`TestInitClampsMtime` |
+| S31 | 可复用会话先于目标处同名文件的全量哈希；init 的 context 已取消 → 中止、不建会话；mtime 被改后的补记录复用原 `itemId`，`sync_items` 无重复行 | 6.1、7.5 | `TestInitReusesSessionBeforeHashing`、`TestInitHashHonorsContext`、`TestNoDuplicateItems` |
+| S32 | 哈希在 context 取消后一个块内返回 | 7.1、7.3 | `TestHashFileHonorsContext` |
+| S33 | 临时文件被其他句柄以不共享删除方式占住 300 ms 后释放 → `RenameNoReplace` 重试后成功 | 7.1 | `TestRenameNoReplaceRetriesSharingViolation` |
+| S34 | 文件名 252 字符（目标处同名已存在）、UTF-16 超 255 的文件名 / 目录名、加设备目录后总长超 4096 → init 即 `BAD_NAME`；248 字符可以 | 5.2 | `TestInitRejectsNamesTooLongForNumbering` |
+| S35 | init 建临时文件期间运行清理、并发查询会话 → 会话不被删、无孤儿；清理取快照后会话被续期 → 不删 | 7.2 | `TestInitSessionSurvivesCleanupDuringCreate`、`TestCleanupRechecksExpiry` |
+| S36 | verify 的 `size` 合计溢出（`1` + `MaxInt64`）→ `400` | 6.5 | `TestSyncVerifySizeOverflow` |
 
 ### 11.2 App（单元 / widget）
 

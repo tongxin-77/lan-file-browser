@@ -25,7 +25,7 @@ type fileRenameInformation struct {
 // 这里用 os.Root 打开目录句柄，再以该句柄为 RootDirectory 调 NtSetInformationFile(FileRenameInformation,
 // ReplaceIfExists = FALSE)：由文件系统原子判定目标是否存在，外部程序同时写入同名文件也不会被覆盖；
 // 改名不需要硬链接，FAT / exFAT 同样适用。名称均为单段（调用方已校验），不跟随重解析点。
-// 杀毒 / 索引短暂占用导致“拒绝访问”时重试约 1 秒（同 config.Save）。
+// 杀毒 / 索引 / 网盘短暂占用导致“拒绝访问”“共享冲突”“锁冲突”时重试约 1 秒（同 config.Save）。
 func RenameNoReplace(root *os.Root, dir, oldName, newName string) error {
 	if dir == "" {
 		dir = "."
@@ -37,11 +37,17 @@ func RenameNoReplace(root *os.Root, dir, oldName, newName string) error {
 	defer d.Close()
 	for i := 0; ; i++ {
 		err = renameAt(windows.Handle(d.Fd()), oldName, newName)
-		if err == nil || i == 20 || !errors.Is(err, fs.ErrPermission) {
+		if err == nil || i == 20 || !transient(err) {
 			return err
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// transient 报告改名失败是否可能是他人短暂占用。
+func transient(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
 func renameAt(dir windows.Handle, oldName, newName string) error {

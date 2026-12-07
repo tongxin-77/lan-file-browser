@@ -304,7 +304,7 @@ delete 的请求级错误用第 7 节统一格式，此时**不删除任何文�
 | `NO_RECYCLE_BIN` | 409 | 删除：所在盘没有回收站或放不下（仅出现在 4.10 的 `failed` 中） |
 | `TOO_LARGE` | 413 | 上传超过单文件上限 |
 | `BAD_NAME` | 400 | 同步：文件名 Windows 不支持或落地后不可见（08 §5.2） |
-| `OFFSET_MISMATCH` | 409 | 同步：上传偏移与服务端已收字节不一致 / 同一会话并发写 / commit 时未收全；响应附 `offset`（08 §6.2） |
+| `OFFSET_MISMATCH` | 409 | 同步：上传偏移与服务端已收字节不一致 / 同一会话并发写 / commit 时未收全 / 取消（`DELETE`）时会话正在写入；响应附 `offset`（08 §6.2、§6.4a） |
 | `CHECKSUM_MISMATCH` | 422 | 同步：commit 时大小或 sha256 与声明不一致（08 §6.4） |
 | `TOO_MANY_UPLOADS` | 429 | 同步：本设备未过期上传会话超过上限（08 §7.3） |
 | `INSUFFICIENT_STORAGE` | 507 | 同步：片库所在盘剩余空间不足（含预留余量，08 §7.4） |
