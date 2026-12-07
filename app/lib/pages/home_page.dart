@@ -17,6 +17,7 @@ import '../widgets/settings_sheet.dart';
 import '../widgets/thumb.dart';
 import 'browser_page.dart';
 import 'player_page.dart';
+import 'sync_page.dart';
 
 /// 首页：电脑名、连接状态、共享列表（03 §4.1）。
 class HomePage extends StatefulWidget {
@@ -169,6 +170,11 @@ class _HomePageState extends State<HomePage> {
     context,
     version: PackageInfo.fromPlatform().then((i) => i.version),
     onCheck: () => updateChecker.checkNow(widget.client),
+    onSync: () => Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => SyncPage(server: widget.server, client: widget.client),
+      ),
+    ),
   );
 
   Future<void> _load() async {

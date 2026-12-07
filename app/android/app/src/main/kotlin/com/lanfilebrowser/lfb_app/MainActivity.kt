@@ -1,7 +1,9 @@
 package com.lanfilebrowser.lfb_app
 
 import android.content.Context
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -10,6 +12,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.core.content.FileProvider
@@ -94,6 +97,13 @@ class MainActivity : FlutterActivity() {
                             result.error("INSTALL_FAILED", e.message, null)
                         }
                     }
+                    // 手机文件夹同步：全部文件访问（docs/08-sync.md 9.1）
+                    "hasAllFilesAccess" -> result.success(hasAllFilesAccess())
+                    "requestAllFilesAccess" -> {
+                        requestAllFilesAccess()
+                        result.success(null)
+                    }
+                    "storageRoots" -> result.success(storageRoots())
                     // App 更新兜底：系统浏览器打开 Release 页面（docs/02-release.md 5.2）
                     "openUrl" -> result.success(
                         try {
@@ -109,6 +119,52 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun hasAllFilesAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+    // Android 11+ 跳系统设置手动开启；更低版本请求存储运行时权限（结果由 Dart 回到前台后重新判定）
+    private fun requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ),
+                REQUEST_STORAGE,
+            )
+        }
+    }
+
+    // 内部存储 + 可移除存储（SD 卡）的根目录；Android/data 等应用私有目录不在其中
+    private fun storageRoots(): List<String> {
+        val roots = mutableListOf(Environment.getExternalStorageDirectory().absolutePath)
+        for (dir in getExternalFilesDirs(null)) {
+            val path = dir?.absolutePath ?: continue
+            val i = path.indexOf("/Android/data/")
+            if (i > 0) {
+                val root = path.substring(0, i)
+                if (root !in roots) roots.add(root)
+            }
+        }
+        return roots
     }
 
     // 窗口未单独设置亮度（-1）时读系统亮度；多数机型范围 0–255，部分机型更大或非线性，仅作起点
@@ -252,6 +308,10 @@ class MainActivity : FlutterActivity() {
         return cm.allNetworks.any {
             cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
+    }
+
+    companion object {
+        private const val REQUEST_STORAGE = 4201
     }
 
     override fun onDestroy() {

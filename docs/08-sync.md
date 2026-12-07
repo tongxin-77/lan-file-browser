@@ -348,7 +348,7 @@ flowchart TD
 | ---- | ---- |
 | 入口 | 设置 → “同步到电脑”：任务列表、新建任务、每个任务的状态与计数（待传 / 已传 / 等待删除 / 已删除 / 保留 / 失败） |
 | 全部文件访问 | Android 11+：`Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` 跳转系统设置手动开启，回到 App 用 `Environment.isExternalStorageManager()` 判定；Android 10 及以下：`READ/WRITE_EXTERNAL_STORAGE`（`requestLegacyExternalStorage`）。未授予时功能不可用，显示说明与“去开启”按钮 |
-| 可选文件夹 | `/storage/emulated/0` 下及 SD 卡（`/storage/XXXX-XXXX`）；`Android/data`、`Android/obb` 即使有全部文件访问也不可读，不可选 |
+| 可选文件夹 | `/storage/emulated/0` 下及 SD 卡（`/storage/XXXX-XXXX`）；`Android/data`、`Android/obb` 即使有全部文件访问也不可读，不可选。P2 实现：App 内简单选择器（`dart:io` 列目录，根目录由原生 `storageRoots` 给出：外部存储根 + `getExternalFilesDirs` 推出的 SD 卡根），不显示以 `.` 开头的文件夹，存储根本身不可选 |
 | 通知 | Android 13+ 申请 `POST_NOTIFICATIONS`；拒绝时同步照常，但前台服务通知与熔断通知不可见，任务页顶部提示 |
 | 新建任务 | 选电脑（已保存的电脑）→ 选片库（5.1）→ 选手机文件夹 → `<文件夹名>`（可改；设备目录由电脑决定，5.2）→ 处理方式（保留 / 确认后删除 + 宽限天数）→ 网络（仅 Wi-Fi，默认开）。选“确认后删除”时二次确认文案：“确认电脑上已完整保存后，过 N 天删除手机上的文件。电脑上的文件被移走或改动时不会删除。” |
 
@@ -360,8 +360,8 @@ flowchart TD
 | 跳过：隐藏 | 任一路径段以 `.` 开头（含 Android 的 `.pending-*`、`.trashed-*`、`.thumbnails`、`.nomedia`）；文件夹内有 `.nomedia` **不**影响同步 |
 | 跳过：临时 | 扩展名 `.tmp .part .crdownload .download .downloading .partial .!qB .td .aria2`（大小写不敏感）；存在同名 `<文件名>.aria2` 的文件 |
 | 跳过：其他 | 空目录（只同步文件）；无读权限的文件 |
-| 稳定性（R5） | `now − mtime ≥ 60 s`，且本次与上次扫描（间隔 ≥ 60 s）的 size、mtime 都相同；观察值存 `sync_files.seen_size / seen_mtime / seen_at` |
-| 增量哈希 | 已有记录且 size、mtime 都未变 → 不重算 sha256；任一变化 → 重新观察、稳定后重算（`package:crypto` 流式计算，或原生侧计算，待选型） |
+| 稳定性（R5） | `now − mtime ≥ 60 s`，且本次与上次扫描（间隔 ≥ 60 s）的 size、mtime 都相同；观察值存 `sync_files.seen_size / seen_mtime / seen_at`（`seen_at` 为当前观察值首次出现的时间，观察值变化时重置）。尚未通过门槛的文件状态为 `observing`（9.4）。因此新文件最早在第二次扫描（≥ 60 秒后）才入队 |
+| 增量哈希 | 已有记录且 size、mtime 都未变 → 不重算 sha256；任一变化 → 重新观察、稳定后重算（已定：`package:crypto` 流式计算，放在 `Isolate.run` 中避免卡 UI） |
 | 文件变化 | 已上传的文件 size/mtime 变化 → 视为新内容，回到 `pending` 重新上传（服务端会落地为 ` (1)` 新文件，旧文件不动）；正处于删除流程的，按 R4 退回 |
 | 上传顺序 | 按 `(mtime 升序, 路径)` 取下一个 `pending`：**最旧的先传**；新出现 / 新修改的文件 mtime 最大，自然排在末尾。正在上传的文件不被打断。顺序只影响上传先后，**不影响任何删除判定** |
 | 并发 | 每任务同时 1 个文件上传；全部任务合计最多 2 个 |
@@ -391,7 +391,7 @@ flowchart TD
 | `size` / `mtime` / `sha256` | 计算哈希时的值（R4 复核依据） |
 | `seen_size` / `seen_mtime` / `seen_at` | 稳定性观察（R5） |
 | `state` | 见 9.4 |
-| `upload_id` / `offset` | 进行中的会话 |
+| `upload_id` / `upload_offset` | 进行中的会话（列名不用 `offset`：SQL 关键字） |
 | `item_id` / `remote_path` / `remote_sha256` | 回执 |
 | `verified_at` / `delete_after` | 首次 verify `ok` 时间 / 宽限到期时间 |
 | `errors` / `last_error` / `next_retry_at` | 错误次数、原因、退避重试时间 |
@@ -399,11 +399,14 @@ flowchart TD
 
 `delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`（`ok` / `failed`）。只增不改，不自动清理。
 
+库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 1；P2 已建 `delete_log` 表但不使用）。移除任务只删本地 `sync_tasks` / `sync_files` 记录，不碰任何文件。
+
 ### 9.4 状态机
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: 稳定 + 已算 sha256
+    [*] --> observing: 扫描发现
+    observing --> pending: 稳定 + 已算 sha256
     pending --> uploading: 轮到该文件, init
     uploading --> uploaded: commit 回执 / init 秒传
     uploading --> pending: 网络错误、409、404 会话过期(退避后重试)
@@ -423,6 +426,7 @@ stateDiagram-v2
 
 | 转换 | 条件 |
 | ---- | ---- |
+| → `observing` | 扫描新发现的文件，或已有记录的文件 size/mtime 变化（清空哈希、会话与回执，作为新内容重新上传） |
 | → `pending` | 文件通过跳过规则与稳定性门槛，sha256 已算 |
 | `pending → uploading` | 任务未暂停、网络条件满足、电脑可达且 serverId 一致 |
 | `uploading → uploaded` | 收到 commit 回执或 init `exists`，回执 `size`、`sha256` 与本地记录一致（不一致 → `error` 并熔断） |
@@ -434,6 +438,8 @@ stateDiagram-v2
 | `kept → pending` | 本地文件 size/mtime 变化，或用户在列表中“重新上传”（不会自动重回删除） |
 
 - 原则（R8）：除 `waiting_delete → deleted` 外，所有边都不删除文件；异常只能把文件推向 `kept` / `pending` / 原地等待。
+- P2 实现（仅保留模式，`lib/services/sync_engine.dart`）：状态只在 `observing / pending / uploading / uploaded / kept / error` 之间转换，没有 `verified / waiting_delete / deleted`，代码中没有任何删除手机文件的调用（测试静态检查）。回执写入后保留模式直接记为 `kept`（`reason` 为空 = 正常已传；非空 = 异常保留，如“电脑不支持的文件名”“电脑上没有对应的同步记录”），使 P4 由保留改为删除时不会把之前的文件纳入删除。
+- P2 错误处理：网络错误 → `pending`（保留 `upload_id` 以便续传）+ 退避 2、4、8… 秒（≤ 5 分钟）并调用 `LfbClient.reconnect`，重连失败则本次停止；5xx / 无法识别的响应 / 409 连续 3 次以上 → 同样退避；连续 5 次 → `error`（30 分钟后自动回到 `pending`）；`400 BAD_NAME` → `kept`；`422` / 其他 `400` → `error`（清会话）；会话 `404`（HEAD / PUT / commit）→ 清会话重新 init 一次（命中秒传或会话复用），init `404` / `403` / `507` → 任务暂停（需用户点“继续”）；`503` / `429` → 本次停止，文件 `pending`；`401` → 全部停止。
 - App 被杀、重启：`uploading` 先 `GET /api/sync/upload/{id}` 续传；查询失败回到 `pending`（重新 init，有秒传与会话复用兜底）。
 - 模式切换：删除 → 保留：所有 `verified` / `waiting_delete` 立即改 `kept`。保留 → 删除：只对此后上传的文件生效，之前已是 `kept` 的文件不纳入删除（已定）。
 - `deleted` 的文件若之后在原路径又出现同名文件 → 按新文件处理。
@@ -473,7 +479,8 @@ stateDiagram-v2
 | 国产 ROM | 电池优化 / 自启动 / 后台运行限制会使 WorkManager 长时间不执行：任务页提供“后台同步设置”引导（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 需 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`；小米 / 华为 / OPPO / vivo 的自启动页只能给文字说明与尝试跳转），并显示“上次后台同步：x 小时前” |
 | VPN 绕过 | 现有 `bindProcessToWifi`（01 §7.1）在 `MainActivity` 中注册，后台无 Activity 时不生效。需移到 `Application.onCreate`（进程级，Activity 与后台 Worker / 前台服务都能用），或在 Worker / 服务启动时单独绑定、结束时视 Activity 是否存在决定是否解绑 |
 | 单实例 | 前台、Worker、前台服务可能同时被拉起：同一时刻只允许一个同步引擎运行（本地库中的租约行 + 心跳，超时 2 分钟可接管） |
-| 播放 | 本 App 正在播放视频时暂停上传（避免抢带宽造成卡顿），播放结束后继续；电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定 |
+| 播放 | 本 App 正在播放视频时暂停上传（避免抢带宽造成卡顿），播放结束后继续；电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定。P2 只在“同步到电脑”页面打开时运行，离开页面即停止，播放页与同步不会同时活跃，无需额外处理；P3 后台同步时再实现 |
+| P2 前台手动 | 只在“同步到电脑”页面处于前台时运行：点“立即同步”→ 扫描 → 上传 → 仍有文件等待稳定或退避时每 60 秒（或退避到期）再扫；离开页面或 App 退到后台（`AppLifecycleListener.onHide`）→ 在块之间安全停止，`uploading` 与会话保留，下次先 HEAD 续传。全部任务合计最多 2 个同时运行，每任务 1 个文件；未做 FileObserver（P3）。`wifi_only` 列已建，P2 不判断网络类型 |
 
 ### 9.8 刷新索引与对账
 
@@ -498,10 +505,10 @@ stateDiagram-v2
 | ---- | ---- | ---- |
 | `workmanager`（Flutter 插件） | 周期后台任务 | 待选型；或原生 Kotlin WorkManager + MethodChannel |
 | 前台服务插件 | `dataSync` 前台服务与进度通知 | 待选型（如 `flutter_foreground_task`），需支持 Android 14 服务类型与 15 的 `onTimeout` |
-| `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` | 前台与后台 isolate 共用同一库文件，靠 9.7 单实例保证一个写入者 |
+| `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` | 已加为直接依赖 `^2.4.6`（原为 flutter_cache_manager 的传递依赖）；测试用 dev 依赖 `sqflite_common_ffi`。前台与后台 isolate 共用同一库文件，靠 9.7 单实例保证一个写入者 |
 | 通知 | 熔断通知、进度通知 | 待选型（如 `flutter_local_notifications`） |
 | `MANAGE_EXTERNAL_STORAGE` | 全部文件访问 | 自装 APK，不受商店政策约束 |
-| `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="29"`） | Android 10 及以下 | |
+| `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="29"`） | Android 10 及以下 | 已声明（P2）；`MANAGE_EXTERNAL_STORAGE` 同。原生方法 `hasAllFilesAccess` / `requestAllFilesAccess` / `storageRoots` 在 `MainActivity` 的 `com.lanfilebrowser/platform` 通道 |
 | `POST_NOTIFICATIONS` | Android 13+ 通知 | 运行时申请 |
 | `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC` | 前台服务 | Android 14+ 必需后者 |
 | `RECEIVE_BOOT_COMPLETED` | 重启后恢复 WorkManager | WorkManager 自带 |
@@ -586,7 +593,7 @@ stateDiagram-v2
 | 阶段 | 内容 | 验收 |
 | ---- | ---- | ---- |
 | P1 | 服务端：迁移 500–502、6.1–6.6 接口、7.1–7.6、新错误码、管理页同步来源与空间（第 10 节） | 11.1 全部通过。**进度**：接口、迁移、错误码、清理与 11.1 测试已完成（`internal/syncup`、`internal/api/sync_handlers.go`）；第 10 节管理页（`GET /api/admin/shares/{id}/sync` 与页面区块）未做 |
-| P2 | App 前台手动同步，**仅保留模式**：权限引导、任务管理、扫描与跳过规则、哈希、上传与续传、状态机（无删除边）、刷新索引 | 11.2 中 A2、A8–A12 |
+| P2 | App 前台手动同步，**仅保留模式**：权限引导、任务管理、扫描与跳过规则、哈希、上传与续传、状态机（无删除边）、刷新索引 | 11.2 中 A2、A8–A12。**进度**：已实现（`lib/services/sync_*.dart`、`lib/pages/sync_page.dart`、`sync_add_page.dart`，入口：首页设置 →“同步到电脑”），测试 `test/sync_test.dart`（假服务端 `test/sync_fake_server.dart`）；未上真机（07 §1） |
 | P3 | 后台调度：WorkManager、前台服务、`bindProcessToWifi` 迁移、单实例、电池优化引导、FileObserver | 11.3 后台各项 |
 | P4 | 删除模式（**最后上线**）：verify、宽限期、熔断、删除日志与取回 | 11.2 全部；11.3 删除各项；先在开发者自己的手机上用宽限期 7 天跑满两周 |
 

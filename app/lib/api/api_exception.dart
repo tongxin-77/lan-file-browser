@@ -9,10 +9,13 @@ sealed class LfbException implements Exception {
 
 /// 服务端返回的错误：`{"error":{"code":"...","message":"..."}}`（03 §7）。
 class ApiException extends LfbException {
-  const ApiException(this.statusCode, this.code, String message)
+  const ApiException(this.statusCode, this.code, String message, {this.offset})
     : super(message);
 
   final int statusCode;
+
+  /// `409 OFFSET_MISMATCH` 响应附带的服务端已收字节（08 §6.2、§6.4）；其他错误为 null。
+  final int? offset;
 
   /// UNAUTHORIZED / NOT_FOUND / FORBIDDEN / BAD_PATH / SHARE_OFFLINE / LOCKED …；
   /// 响应体不是统一错误格式时为 `HTTP_<状态码>`。

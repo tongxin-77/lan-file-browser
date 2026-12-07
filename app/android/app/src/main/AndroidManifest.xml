@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 保存图片到相册：Android 10+ 走 MediaStore 无需权限，9 及以下需要（gal 插件） -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- 手机文件夹同步到电脑：全部文件访问（docs/08-sync.md 9.1、9.10；自装 APK 不上架商店） -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <!-- App 内更新：调用系统安装器（docs/02-release.md 5.2） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application

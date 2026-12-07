@@ -333,6 +333,7 @@ class LfbClient {
     Map<String, String>? query,
     Map<String, String>? headers,
     Object? body,
+    List<int>? bytes,
     Duration? timeout,
   }) async {
     final req = http.Request(method, _uri(path, query));
@@ -340,7 +341,10 @@ class LfbClient {
     final v = vault;
     if (v != null) req.headers['X-Vault'] = v.session;
     if (headers != null) req.headers.addAll(headers);
-    if (body != null) {
+    if (bytes != null) {
+      req.headers['Content-Type'] = 'application/octet-stream';
+      req.bodyBytes = bytes;
+    } else if (body != null) {
       req.headers['Content-Type'] = 'application/json';
       req.body = jsonEncode(body);
     }
@@ -379,12 +383,14 @@ class LfbClient {
   /// 把错误响应转为 [ApiException]；非统一格式时用通用文案。
   static ApiException parseError(http.Response res) {
     try {
-      final err = (jsonDecode(utf8.decode(res.bodyBytes)) as Map)['error'];
+      final body = jsonDecode(utf8.decode(res.bodyBytes)) as Map;
+      final err = body['error'];
       if (err is Map && err['code'] is String) {
         return ApiException(
           res.statusCode,
           err['code'] as String,
           (err['message'] as String?) ?? '请求失败（${res.statusCode}）',
+          offset: (body['offset'] as num?)?.toInt(),
         );
       }
     } on Object {
@@ -438,6 +444,166 @@ class LfbClient {
   Future<void> lockVault(String session) async {
     await _send('POST', '/api/vault/lock', headers: {'X-Vault': session});
   }
+
+  // ---- 手机文件夹同步（08 §6；仅 Bearer，不走 ?t=） ----
+
+  /// `POST /api/sync/init`：秒传时 [SyncInit.receipt] 非空，否则返回会话与偏移。
+  Future<SyncInit> syncInit({
+    required String share,
+    required String path,
+    required String src,
+    required int size,
+    required String sha256,
+    required int mtime,
+  }) async {
+    final res = await _send(
+      'POST',
+      '/api/sync/init',
+      body: {
+        'share': share,
+        'path': path,
+        'src': src,
+        'size': size,
+        'sha256': sha256,
+        'mtime': mtime,
+      },
+    );
+    return SyncInit.fromJson(_json(res));
+  }
+
+  /// `PUT /api/sync/upload/{id}?offset=n`，返回服务端新的已收字节。
+  /// 偏移不一致时抛 `409 OFFSET_MISMATCH`（[ApiException.offset] 为服务端已收字节）。
+  Future<int> syncPut(String uploadId, int offset, List<int> bytes) async {
+    final res = await _send(
+      'PUT',
+      '/api/sync/upload/${Uri.encodeComponent(uploadId)}',
+      query: {'offset': '$offset'},
+      bytes: bytes,
+      timeout: const Duration(seconds: 60),
+    );
+    return (_json(res)['offset'] as num).toInt();
+  }
+
+  /// `HEAD /api/sync/upload/{id}`：续传位置（响应头 `Upload-Offset`）；会话不存在 404。
+  Future<int> syncOffset(String uploadId) async {
+    final res = await _send(
+      'HEAD',
+      '/api/sync/upload/${Uri.encodeComponent(uploadId)}',
+    );
+    final v = int.tryParse(res.headers['upload-offset'] ?? '');
+    if (v == null) {
+      throw ApiException(res.statusCode, 'BAD_RESPONSE', '服务器返回了无法识别的数据');
+    }
+    return v;
+  }
+
+  /// `POST /api/sync/upload/{id}/commit`：服务端全量校验后落地，返回回执。
+  Future<SyncReceipt> syncCommit(String uploadId) async {
+    final res = await _send(
+      'POST',
+      '/api/sync/upload/${Uri.encodeComponent(uploadId)}/commit',
+      timeout: const Duration(minutes: 10), // 服务端全量 sha256，大文件较慢
+    );
+    final r = _json(res)['receipt'];
+    if (r is! Map) {
+      throw ApiException(res.statusCode, 'BAD_RESPONSE', '服务器返回了无法识别的数据');
+    }
+    return SyncReceipt.fromJson(r.cast<String, dynamic>());
+  }
+
+  /// `GET /api/sync/manifest`：本设备在该片库的同步记录（按 itemId 升序分页）。
+  Future<({List<SyncManifestItem> items, int? next})> syncManifest(
+    String share, {
+    String? src,
+    int after = 0,
+    int limit = 500,
+  }) async {
+    final res = await _send(
+      'GET',
+      '/api/sync/manifest',
+      query: {
+        'share': share,
+        'src': ?src,
+        'after': '$after',
+        'limit': '$limit',
+      },
+    );
+    final j = _json(res);
+    return (
+      items: [
+        for (final e in (j['items'] as List?) ?? const [])
+          SyncManifestItem.fromJson((e as Map).cast<String, dynamic>()),
+      ],
+      next: (j['next'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// commit 回执（08 §2）：[path] 为片库内落地路径（含设备目录）。
+class SyncReceipt {
+  const SyncReceipt({
+    required this.itemId,
+    required this.path,
+    required this.size,
+    required this.sha256,
+  });
+
+  factory SyncReceipt.fromJson(Map<String, dynamic> j) => SyncReceipt(
+    itemId: (j['itemId'] as num).toInt(),
+    path: j['path'] as String? ?? '',
+    size: (j['size'] as num).toInt(),
+    sha256: j['sha256'] as String? ?? '',
+  );
+
+  final int itemId;
+  final String path;
+  final int size;
+  final String sha256;
+}
+
+/// `POST /api/sync/init` 结果：[receipt] 非空为秒传，否则 [uploadId] + [offset]。
+class SyncInit {
+  const SyncInit({this.receipt, this.uploadId, this.offset = 0});
+
+  factory SyncInit.fromJson(Map<String, dynamic> j) {
+    final r = j['receipt'];
+    return SyncInit(
+      receipt: j['exists'] == true && r is Map
+          ? SyncReceipt.fromJson(r.cast<String, dynamic>())
+          : null,
+      uploadId: j['uploadId'] as String?,
+      offset: (j['offset'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final SyncReceipt? receipt;
+  final String? uploadId;
+  final int offset;
+}
+
+/// manifest 条目（08 §6.6）。
+class SyncManifestItem {
+  const SyncManifestItem({
+    required this.itemId,
+    required this.src,
+    required this.path,
+    required this.size,
+    required this.sha256,
+  });
+
+  factory SyncManifestItem.fromJson(Map<String, dynamic> j) => SyncManifestItem(
+    itemId: (j['itemId'] as num).toInt(),
+    src: j['src'] as String? ?? '',
+    path: j['path'] as String? ?? '',
+    size: (j['size'] as num).toInt(),
+    sha256: j['sha256'] as String? ?? '',
+  );
+
+  final int itemId;
+  final String src;
+  final String path;
+  final int size;
+  final String sha256;
 }
 
 /// 加密片库解锁会话与其解锁的 shareId。

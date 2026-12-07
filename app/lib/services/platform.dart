@@ -151,6 +151,36 @@ class PlatformService {
     }
   }
 
+  /// 是否可读写手机上的全部文件（08 §9.1）：Android 11+ 为“所有文件访问权限”
+  /// （`Environment.isExternalStorageManager()`），更低版本为存储运行时权限。
+  static Future<bool> hasAllFilesAccess() async {
+    try {
+      return await _channel.invokeMethod<bool>('hasAllFilesAccess') ?? false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  /// 去开启全部文件访问：Android 11+ 打开系统设置页，更低版本弹运行时权限框。
+  /// 结果在回到 App 后用 [hasAllFilesAccess] 重新判定。
+  static Future<void> requestAllFilesAccess() async {
+    try {
+      await _channel.invokeMethod<void>('requestAllFilesAccess');
+    } on Exception {
+      // 忽略
+    }
+  }
+
+  /// 可选的存储根目录：内部存储与 SD 卡（`/storage/XXXX-XXXX`）。
+  static Future<List<String>> storageRoots() async {
+    try {
+      final r = await _channel.invokeMethod<List<Object?>>('storageRoots');
+      return [...?r?.whereType<String>()];
+    } on Exception {
+      return const ['/storage/emulated/0'];
+    }
+  }
+
   /// 用系统浏览器打开 [url]（浏览器不受本进程绑定 Wi-Fi 的影响，可走 VPN / 代理）。
   static Future<bool> openUrl(String url) async {
     try {
