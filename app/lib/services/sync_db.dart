@@ -122,6 +122,7 @@ class SyncFile {
     this.deleteAfter,
     this.delEligible = false,
     this.noDelete = false,
+    this.checksumFails = 0,
   });
 
   factory SyncFile.fromRow(Map<String, Object?> r) => SyncFile(
@@ -147,6 +148,7 @@ class SyncFile {
     deleteAfter: r['delete_after'] as int?,
     delEligible: (r['del_eligible'] as int? ?? 0) != 0,
     noDelete: (r['no_delete'] as int? ?? 0) != 0,
+    checksumFails: r['checksum_fails'] as int? ?? 0,
   );
 
   final int taskId;
@@ -183,6 +185,10 @@ class SyncFile {
 
   /// 永不删除（用户“重新上传”、取回的文件、删除前重算哈希不一致等）。
   final bool noDelete;
+
+  /// 本内容 commit 得到 `422 CHECKSUM_MISMATCH` 的次数（与网络错误等的 [errors] 分开，
+  /// 第 2 次熔断，08 §9.6）；本地文件变化（新内容）时清零。
+  final int checksumFails;
 }
 
 /// 删除日志（08 §9.9），只增；`result` 先记 `pending`，删除后改 `ok` / `failed`。
@@ -281,8 +287,9 @@ class SyncDb {
   final Database db;
 
   /// 1：P2 初始；2：租约 `sync_leases`、元数据 `sync_meta`（P3）；
-  /// 3：删除模式（P4）`sync_files.del_eligible / no_delete`、`delete_log.share_name`、`sync_verify`。
-  static const _version = 3;
+  /// 3：删除模式（P4）`sync_files.del_eligible / no_delete`、`delete_log.share_name`、`sync_verify`；
+  /// 4：`sync_files.checksum_fails`（422 单独计数）。
+  static const _version = 4;
 
   static Future<SyncDb>? _shared;
 
@@ -304,7 +311,12 @@ class SyncDb {
         version: _version,
         rollbackActiveTransactionOnOpen: background ? false : null,
         onCreate: (db, _) async {
-          for (final s in [..._schema, ..._schemaV2, ..._schemaV3]) {
+          for (final s in [
+            ..._schema,
+            ..._schemaV2,
+            ..._schemaV3,
+            ..._schemaV4,
+          ]) {
             await db.execute(s);
           }
         },
@@ -316,6 +328,11 @@ class SyncDb {
           }
           if (from < 3) {
             for (final s in _schemaV3) {
+              await db.execute(s);
+            }
+          }
+          if (from < 4) {
+            for (final s in _schemaV4) {
               await db.execute(s);
             }
           }
@@ -347,6 +364,10 @@ class SyncDb {
       status TEXT NOT NULL,
       at INTEGER NOT NULL
     )''',
+  ];
+
+  static const _schemaV4 = [
+    'ALTER TABLE sync_files ADD COLUMN checksum_fails INTEGER NOT NULL DEFAULT 0',
   ];
 
   static const _schema = [
@@ -717,23 +738,36 @@ class SyncDb {
     return rows.first['t'] as int?;
   }
 
-  /// 退避到期的 error 回到 pending（08 §9.4 error → pending）。
-  Future<void> retryDueErrors(int taskId, int now) => db.update(
-    'sync_files',
-    {'state': SyncState.pending},
-    where: 'task_id = ? AND state = ? AND next_retry_at <= ?',
-    whereArgs: [taskId, SyncState.error, now],
+  /// 退避到期的 error 回到 pending（08 §9.4 error → pending）；还没算出 sha256 的
+  /// （读取失败）回到 observing 重新观察，错误次数清零。
+  Future<void> retryDueErrors(int taskId, int now) => db.rawUpdate(
+    "UPDATE sync_files SET state = CASE WHEN sha256 IS NULL THEN 'observing' "
+    "ELSE 'pending' END, errors = CASE WHEN sha256 IS NULL THEN 0 ELSE errors END "
+    "WHERE task_id = ? AND state = 'error' AND next_retry_at <= ?",
+    [taskId, now],
   );
 
-  /// 用户“重试 / 重新上传”：error 或 kept 回到 pending。kept 的文件重新上传后永不删除
-  /// （08 §9.4 “不会自动重回删除”）。
+  /// 用户“重试 / 重新上传”：error 或 kept 回到 pending（还没算出 sha256 的回到 observing）。
+  /// kept 的文件重新上传后永不删除（08 §9.4 “不会自动重回删除”）。
   Future<void> requeue(int taskId, String rel) => db.rawUpdate(
     "UPDATE sync_files SET no_delete = CASE WHEN state = 'kept' THEN 1 ELSE no_delete END, "
-    "state = 'pending', errors = 0, last_error = NULL, next_retry_at = NULL, "
+    "state = CASE WHEN sha256 IS NULL THEN 'observing' ELSE 'pending' END, "
+    'errors = 0, last_error = NULL, next_retry_at = NULL, '
     'reason = NULL, upload_id = NULL, upload_offset = 0 '
-    'WHERE task_id = ? AND rel = ? AND sha256 IS NOT NULL AND state IN (?, ?)',
+    'WHERE task_id = ? AND rel = ? AND state IN (?, ?)',
     [taskId, rel, SyncState.error, SyncState.kept],
   );
+
+  /// 任务中仍有上传会话的 `upload_id`（移除任务前取消用）。
+  Future<List<String>> uploadIds(int taskId) async => [
+    for (final r in await db.query(
+      'sync_files',
+      columns: ['upload_id'],
+      where: 'task_id = ? AND upload_id IS NOT NULL',
+      whereArgs: [taskId],
+    ))
+      r['upload_id']! as String,
+  ];
 
   Future<SyncCounts> counts(int taskId) async {
     final rows = await db.rawQuery(

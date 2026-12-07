@@ -84,6 +84,7 @@ class SyncForeground {
 
   void _onShow() {
     _visible = true;
+    _ctl?.clearUserStops(); // 回到前台：用户停止的任务恢复定时触发
     if (_ctl != null) _restart();
   }
 
@@ -112,7 +113,7 @@ class SyncForeground {
       if (t.serverId != _serverId || t.paused || r.running || r.refreshing) {
         continue;
       }
-      unawaited(ctl.start(t.id));
+      unawaited(ctl.start(t.id, auto: true)); // 用户停止的任务跳过
     }
   }
 }

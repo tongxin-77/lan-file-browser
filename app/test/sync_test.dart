@@ -616,7 +616,7 @@ void main() {
   });
 
   group('刷新索引与对账（08 §9.8，A12）', () {
-    test('pending 而电脑上已有同 sha256 → 直接记为已传；已传但 manifest 缺记录 → 保留并记异常', () async {
+    test('pending 而电脑上已有同 sha256 → 计数但保持 pending，由 init 秒传确认；已传但 manifest 缺记录 → 保留并记异常', () async {
       final t = await addTask();
       final e = engine();
       write('a.jpg', [1]);
@@ -647,16 +647,20 @@ void main() {
       expect(r.found, 1);
       expect(r.anomalies, 1);
       expect(srv.log.where((l) => l.contains('manifest')), isNotEmpty);
-      final d = await fileOf(t, 'd.jpg');
-      expect(d.state, SyncState.kept);
-      expect(d.itemId, 9);
+      // manifest 不检查落地文件：不直接记为已传
+      expect((await fileOf(t, 'd.jpg')).state, SyncState.pending);
       final bf = await fileOf(t, 'b.jpg');
       expect(bf.state, SyncState.kept);
       expect(bf.reason, '电脑上没有对应的同步记录');
-      // 异常的不自动重传
+      // 异常的不自动重传；d 由 init 秒传确认
       srv.log.clear();
+      srv.initBodies.clear();
       await e.run(t);
-      expect(srv.log.where((l) => l.contains('init')), isEmpty);
+      expect(srv.initPaths, ['Camera/d.jpg']);
+      expect(srv.log.where((l) => l.startsWith('PUT')), isEmpty);
+      final d = await fileOf(t, 'd.jpg');
+      expect(d.state, SyncState.kept);
+      expect(d.itemId, 9);
     });
 
     test('manifest 分页全部拉取', () async {

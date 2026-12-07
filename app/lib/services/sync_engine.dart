@@ -55,7 +55,7 @@ class ReconcileResult {
   /// 本地已传且与 manifest 一致。
   final int consistent;
 
-  /// 本地待传 / 出错，但电脑上已有同内容记录 → 直接记为已传。
+  /// 本地待传 / 出错，电脑上已有同内容记录（不改状态：下次同步由 init 秒传核对落地文件后确认）。
   final int found;
 
   /// 本地已传但 manifest 中无对应记录或 sha256 不同 → 保留并记原因。
@@ -171,6 +171,9 @@ class SyncEngine {
     } on SyncFolderException catch (e) {
       return SyncRunResult(stop: SyncStop.task, message: e.message);
     }
+    for (final id in scan.dropped) {
+      await cancelSession(id);
+    }
     await db.retryDueErrors(task.id, _now);
     await afterScan?.call(scan);
     var uploaded = 0;
@@ -216,9 +219,11 @@ class SyncEngine {
     }
     if (st.type == FileSystemEntityType.notFound) {
       await db.removeFile(task.id, f.rel);
+      await cancelSession(f.uploadId);
       return const _Next();
     }
     if (st.size != size || st.modified.millisecondsSinceEpoch != f.mtime) {
+      await cancelSession(f.uploadId);
       await db.updateFile(task.id, f.rel, {
         'state': SyncState.observing,
         'seen_size': st.size,
@@ -227,6 +232,7 @@ class SyncEngine {
         'sha256': null,
         'upload_id': null,
         'upload_offset': 0,
+        'checksum_fails': 0,
       });
       return const _Next();
     }
@@ -280,6 +286,11 @@ class SyncEngine {
                   if (e.code != 'OFFSET_MISMATCH' || ++mismatches > 3) rethrow;
                   // 偏移不一致：按服务端返回的已收字节继续
                   offset = e.offset ?? await client.syncOffset(uploadId!);
+                } on NetworkException {
+                  // 连接错误（含服务端提前拒绝后断开）：先 HEAD 取偏移续传，按 409 计次，
+                  // 不计入错误次数；HEAD 也失败才按网络错误处理（08 §6.2）
+                  if (++mismatches > 3) rethrow;
+                  offset = await client.syncOffset(uploadId!);
                 }
                 await db.updateFile(task.id, f.rel, {'upload_offset': offset});
                 progress();
@@ -299,15 +310,20 @@ class SyncEngine {
             continue;
           }
         } on ApiException catch (e) {
-          // 会话不存在 / 已过期（或重复 commit）：重新 init 一次，秒传或会话复用兜底
-          if (e.statusCode == 404 && uploadId != null && !restarted) {
-            restarted = true;
+          // 会话不存在 / 已过期（或重复 commit）：重新 init 一次，秒传或会话复用兜底；
+          // 重新 init 后会话接口仍 404 → 文件回 pending 稍后重试（只有 init 的 404 暂停任务）
+          if (e.statusCode == 404 && uploadId != null) {
             uploadId = null;
             offset = 0;
             await db.updateFile(task.id, f.rel, {
               'upload_id': null,
               'upload_offset': 0,
             });
+            if (restarted) {
+              await _retryLater(task, f, '电脑上的上传会话已失效，稍后重试');
+              return const _Next();
+            }
+            restarted = true;
             continue;
           }
           rethrow;
@@ -348,6 +364,7 @@ class SyncEngine {
       'upload_id': null,
       'upload_offset': 0,
       'errors': 0,
+      'checksum_fails': 0,
       'last_error': null,
       'next_retry_at': null,
       'reason': null,
@@ -386,6 +403,7 @@ class SyncEngine {
   }
 
   Future<_Outcome> _readFailed(SyncTask task, SyncFile f) async {
+    await cancelSession(f.uploadId);
     await db.updateFile(task.id, f.rel, {
       'state': SyncState.error,
       'upload_id': null,
@@ -422,7 +440,9 @@ class SyncEngine {
       case (503, _):
         await back();
         return _Halt(SyncStop.task, e.message);
+      // 含反斜杠的名字：服务端按 \ 分段可能判为 BAD_PATH（如 `x\..`），同样是电脑不支持的文件名
       case (400, 'BAD_NAME'):
+      case (400, 'BAD_PATH') when f.rel.contains(r'\'):
         await db.updateFile(task.id, f.rel, {
           'state': SyncState.kept,
           'upload_id': null,
@@ -431,7 +451,10 @@ class SyncEngine {
         });
         return const _Next();
       case (422, _) || (400, _):
-        if (e.code == 'CHECKSUM_MISMATCH' && f.errors + 1 >= 2) {
+        // 同一文件（同一内容）第 2 次 422 才熔断（08 §9.6），与网络错误等的计数分开
+        final checksum = e.code == 'CHECKSUM_MISMATCH';
+        final fails = f.checksumFails + (checksum ? 1 : 0);
+        if (checksum && fails >= 2) {
           await _trip(task, '上传校验连续不一致：${f.rel}');
         }
         await db.updateFile(task.id, f.rel, {
@@ -439,6 +462,7 @@ class SyncEngine {
           'upload_id': null,
           'upload_offset': 0,
           'errors': f.errors + 1,
+          'checksum_fails': fails,
           'last_error': e.code == 'CHECKSUM_MISMATCH' ? '文件校验不一致' : e.message,
           'next_retry_at': _now + errorRetry.inMilliseconds,
         });
@@ -452,6 +476,19 @@ class SyncEngine {
     }
   }
 
+  /// 放弃上传会话时通知服务端取消（08 §6.4a），释放会话名额与空间占用。
+  /// 失败不影响流程：服务端 init 会清理同 src 的旧会话，其余 24 小时后过期。
+  Future<void> cancelSession(String? uploadId) async {
+    if (uploadId == null) return;
+    try {
+      await client.syncCancel(uploadId);
+    } on ApiException {
+      // 409 会话忙 / 500 删不掉 / 404 片库不可见等：不重试
+    } on NetworkException {
+      // 连不上：交给服务端清理
+    }
+  }
+
   Future<void> _trip(SyncTask task, String reason) async {
     if (await db.tripBreaker(task.id, reason, _now)) {
       onBreaker?.call(task, reason);
@@ -459,26 +496,35 @@ class SyncEngine {
   }
 
   /// 刷新索引（08 §9.8）：全量扫描 + 分页拉取 manifest 对账，修正本地状态。
+  ///
+  /// manifest 不按 src 过滤：服务端秒传会复用本设备同片库同 sha256 的任意旧记录（src 可能在
+  /// 别的文件夹），按 itemId 对账必须看全部记录。manifest 不检查落地文件是否还在，因此本地
+  /// 待传 / 出错的文件即使命中也保持原状，交给 init（服务端会核对落地文件）秒传确认。
+  /// [shouldStop] 为真时尽快停止（不再对账）。
   Future<ReconcileResult> refreshIndex(
     SyncTask task, {
     SyncProgress? onProgress,
+    bool Function()? shouldStop,
   }) async {
+    bool stopped() => shouldStop?.call() ?? false;
+    const halted = ReconcileResult(error: '已停止');
     onProgress?.call('正在扫描手机文件夹', null);
     try {
-      await scanner.scan(task);
+      final scan = await scanner.scan(task, cancelled: stopped);
+      for (final id in scan.dropped) {
+        await cancelSession(id);
+      }
     } on SyncFolderException catch (e) {
       return ReconcileResult(error: e.message);
     }
+    if (stopped()) return halted;
     onProgress?.call('正在读取电脑上的同步记录', null);
     final items = <SyncManifestItem>[];
     try {
       var after = 0;
       while (true) {
-        final page = await client.syncManifest(
-          task.shareId,
-          src: '${task.folder}/',
-          after: after,
-        );
+        final page = await client.syncManifest(task.shareId, after: after);
+        if (stopped()) return halted;
         items.addAll(page.items);
         final next = page.next;
         if (next == null || page.items.isEmpty) break;
@@ -499,36 +545,16 @@ class SyncEngine {
     }
 
     final byId = {for (final m in items) m.itemId: m};
-    final bySrc = {for (final m in items) m.src: m};
-    final bySha = <String, SyncManifestItem>{};
-    for (final m in items) {
-      bySha.putIfAbsent(m.sha256, () => m);
-    }
+    final shas = {for (final m in items) (m.sha256, m.size)};
     var consistent = 0, found = 0, anomalies = 0;
-    final deleteMode = (await db.task(task.id))?.deleteMode == true;
     for (final f in (await db.files(task.id)).values) {
+      if (stopped()) return halted;
       final sha = f.sha256;
       if (sha == null) continue;
       switch (f.state) {
         case SyncState.pending || SyncState.error:
-          final same = bySrc['${task.folder}/${f.rel}'];
-          final m = same != null && same.sha256 == sha ? same : bySha[sha];
-          if (m == null || m.size != f.size) continue;
-          final eligible = deleteMode && !f.noDelete;
-          await db.updateFile(task.id, f.rel, {
-            'state': eligible ? SyncState.uploaded : SyncState.kept,
-            'del_eligible': eligible ? 1 : 0,
-            'item_id': m.itemId,
-            'remote_path': m.path,
-            'remote_sha256': m.sha256,
-            'upload_id': null,
-            'upload_offset': 0,
-            'errors': 0,
-            'last_error': null,
-            'next_retry_at': null,
-            'reason': null,
-          });
-          found++;
+          // 只计数：是否真的已在电脑上由 init 秒传（检查落地文件）确认
+          if (shas.contains((sha, f.size))) found++;
         case SyncState.uploaded || SyncState.kept || SyncState.waitingDelete
             when f.itemId != null:
           if (f.reason != null) continue;

@@ -391,7 +391,9 @@ flowchart TD
 | 跳过：隐藏 | 任一路径段以 `.` 开头（含 Android 的 `.pending-*`、`.trashed-*`、`.thumbnails`、`.nomedia`）；文件夹内有 `.nomedia` **不**影响同步 |
 | 跳过：临时 | 扩展名 `.tmp .part .crdownload .download .downloading .partial .!qB .td .aria2`（大小写不敏感）；存在同名 `<文件名>.aria2` 的文件 |
 | 跳过：其他 | 空目录（只同步文件）；无读权限的文件 |
-| 稳定性（R5） | `now − mtime ≥ 60 s`，且本次与上次扫描（间隔 ≥ 60 s）的 size、mtime 都相同；观察值存 `sync_files.seen_size / seen_mtime / seen_at`（`seen_at` 为当前观察值首次出现的时间，观察值变化时重置）。尚未通过门槛的文件状态为 `observing`（9.4）。因此新文件最早在第二次扫描（≥ 60 秒后）才入队 |
+| 稳定性（R5） | `|now − mtime| ≥ 60 s`，且本次与上次扫描（间隔 ≥ 60 s）的 size、mtime 都相同；观察值存 `sync_files.seen_size / seen_mtime / seen_at`（`seen_at` 为当前观察值首次出现的时间，观察值变化时重置）。尚未通过门槛的文件状态为 `observing`（9.4）。因此新文件最早在第二次扫描（≥ 60 秒后）才入队。mtime 在未来（手机时间不准、从别处拷来）的文件用绝对差，实际以两次观察的间隔为准，入队时 `last_error` 提示“文件时间在未来”（任务详情可见）；否则 `now − mtime` 恒为负、永不入队 |
+| 读取失败 | 算 sha256 失败（被占用、无权限）记 `last_error` 并计入 `errors`；连续 3 次（`SyncScanner.maxHashFailures`）→ `error`（“读取手机文件失败（已连续 3 次）”），30 分钟后（或用户“重试”）回到 `observing` 重新观察，期间观察值不变时扫描不动它 |
+| 文件名 | 由列目录结果按目录前缀截取（`childName`），**不做反斜杠替换**：Android 上 `x\b.jpg` 是合法的单段名，替换会与真实的 `b.jpg` 主键冲突。含反斜杠的名字服务端拒收（`BAD_NAME`，或按 `\` 分段出现 `..` 时 `BAD_PATH`），App 都记 `kept`（“电脑不支持的文件名”）。单个条目写库失败（`DatabaseException`）只记到该文件（`last_error`），扫描继续 |
 | 增量哈希 | 已有记录且 size、mtime 都未变 → 不重算 sha256；任一变化 → 重新观察、稳定后重算（已定：`package:crypto` 流式计算，放在 `Isolate.run` 中避免卡 UI） |
 | 文件变化 | 已上传的文件 size/mtime 变化 → 视为新内容，回到 `pending` 重新上传（服务端会落地为 ` (1)` 新文件，旧文件不动）；正处于删除流程的，按 R4 退回 |
 | 上传顺序 | 按 `(mtime 升序, 路径)` 取下一个 `pending`：**最旧的先传**；新出现 / 新修改的文件 mtime 最大，自然排在末尾。正在上传的文件不被打断。顺序只影响上传先后，**不影响任何删除判定** |
@@ -427,14 +429,15 @@ flowchart TD
 | `verified_at` / `delete_after` | 首次 verify `ok` 时间 / 宽限到期时间 |
 | `del_eligible` | 回执写入时（`uploading → uploaded`，或对账恢复为 `uploaded`）数据库中的任务为删除模式且该文件未标记 `no_delete` → 1。**只有它为 1 的文件才可能被删**；默认 0，所以 P2 / P3 已上传的 `kept` 记录、v2 升级上来的记录一律不可删 |
 | `no_delete` | 永不删除：用户“重新上传”的 `kept` 文件、取回的文件、删除前重算哈希不一致、删除失败。本地文件 size / mtime 变化（新内容，扫描回到 `observing`）时清零 |
-| `errors` / `last_error` / `next_retry_at` | 错误次数、原因、退避重试时间 |
+| `errors` / `last_error` / `next_retry_at` | 错误次数、原因、退避重试时间（`observing` 时 `errors` 为连续读取失败次数） |
+| `checksum_fails` | v4：本内容 commit 得到 `422 CHECKSUM_MISMATCH` 的次数，与网络错误等的 `errors` 分开；第 2 次熔断（9.6）；落地成功、本地文件变化时清零，用户“重试”不清零 |
 | `reason` | 进入 `kept` 的原因（可读文字） |
 
 `delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`share_name`（v3）、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`。删除前先插入 `result = pending`，删除后改为 `ok` / `failed`；写日志后条件变化（如刚被改为保留）未删 → `cancelled`（界面不显示）；上次在删除与改写结果之间被杀 → 下次删除阶段开始时按原路径是否还在补记 `ok` / `cancelled`。只增不删，不自动清理；移除任务时保留。
 
 `sync_verify`（v3）：`task_id`、`status`、`at`，每任务只留最近 50 条，用于熔断失败率（9.6）。
 
-库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 3：v1 为 P2 的三张表，P2 已建 `delete_log` 表但不使用；v2（P3）增加租约表 `sync_leases` 与键值表 `sync_meta`（最近一次后台运行；P4 起另存全局熔断 `breaker_global` / `breaker_global_at` 与手机时间高水位 `clock_high`）；v3（P4）给 `sync_files` 加 `del_eligible` / `no_delete`（默认 0）、给 `delete_log` 加 `share_name`、新建 `sync_verify`，均由 `onUpgrade` 补建）。移除任务只删本地 `sync_tasks` / `sync_files` / `sync_verify` 记录，不碰任何文件。
+库文件为 App 数据库目录下的 `sync.db`（`lib/services/sync_db.dart`，schema 版本 4：v1 为 P2 的三张表，P2 已建 `delete_log` 表但不使用；v2（P3）增加租约表 `sync_leases` 与键值表 `sync_meta`（最近一次后台运行；P4 起另存全局熔断 `breaker_global` / `breaker_global_at` 与手机时间高水位 `clock_high`）；v3（P4）给 `sync_files` 加 `del_eligible` / `no_delete`（默认 0）、给 `delete_log` 加 `share_name`、新建 `sync_verify`；v4 给 `sync_files` 加 `checksum_fails`（默认 0），均由 `onUpgrade` 补建）。移除任务只删本地 `sync_tasks` / `sync_files` / `sync_verify` 记录，不碰任何文件。
 
 ### 9.4 状态机
 
@@ -442,12 +445,14 @@ flowchart TD
 stateDiagram-v2
     [*] --> observing: 扫描发现
     observing --> pending: 稳定 + 已算 sha256
+    observing --> error: 读取(算 sha256)连续失败 3 次
     pending --> uploading: 轮到该文件, init
     uploading --> uploaded: commit 回执 / init 秒传
-    uploading --> pending: 网络错误、409、404 会话过期(退避后重试)
-    uploading --> kept: 400 BAD_NAME(电脑不支持的文件名)
-    uploading --> error: 422 / 400 BAD_PATH / 连续失败 ≥ 5 次
+    uploading --> pending: 网络错误、409、500/503、会话 404(重新 init 后仍 404)(退避后重试)
+    uploading --> kept: 400 BAD_NAME / 名字含反斜杠的 BAD_PATH(电脑不支持的文件名)
+    uploading --> error: 422 / 其他 400 / 连续失败 ≥ 5 次
     error --> pending: 退避到期或用户“重试”
+    error --> observing: 未算出 sha256 的(读取失败)退避到期或用户“重试”
     uploaded --> kept: 保留模式 / 不可删(终态)
     uploaded --> waiting_delete: 删除模式, 首次 verify ok, 记 delete_after = verified_at + 宽限
     uploaded --> kept: 首次 verify 非 ok / 模式改为保留
@@ -475,7 +480,26 @@ stateDiagram-v2
 - 原则（R8）：除 `waiting_delete → deleted` 外，所有边都不删除文件；异常只能把文件推向 `kept` / `observing` / `pending` / 原地等待。
 - P2 实现（仅保留模式，`lib/services/sync_engine.dart`）：回执写入后保留模式直接记为 `kept`（`reason` 为空 = 正常已传；非空 = 异常保留，如“电脑不支持的文件名”“电脑上没有对应的同步记录”），P4 起其 `del_eligible = 0`，由保留改为删除时不会纳入删除。
 - P4 实现（`lib/services/sync_delete.dart`）：删除阶段在上传之后执行，**必须持有该任务的租约**（`SyncEngine.run(lease:)`，前台 `SyncController` 与后台 `BackgroundSync` 都传入自己的租约；不传则不删）；先对 `uploaded` 做首次 verify，再对到期的 `waiting_delete` 逐个调用 `deleteSyncedFile`，文件之间检查停止信号 / 租约丢失，可安全停止；某文件得到“暂时无法确认”（网络、`offline`、`error`）即结束本次删除阶段。回执写入时按**数据库中此刻**的任务模式判断是否可删（运行中改为保留的文件不会被纳入）。扫描保留 `deleted` 记录（不当作“已从手机消失”删掉）。
-- P2 错误处理：网络错误 → `pending`（保留 `upload_id` 以便续传）+ 退避 2、4、8… 秒（≤ 5 分钟）并调用 `LfbClient.reconnect`，重连失败则本次停止；5xx / 无法识别的响应 / 409 连续 3 次以上 → 同样退避；连续 5 次 → `error`（30 分钟后自动回到 `pending`）；`400 BAD_NAME` → `kept`；`422` / 其他 `400` → `error`（清会话）；会话 `404`（HEAD / PUT / commit）→ 清会话重新 init 一次（命中秒传或会话复用），init `404` / `403` / `507` → 任务暂停（需用户点“继续”）；`503` / `429` → 本次停止，文件 `pending`；`401` → 全部停止。
+- 错误处理（`SyncEngine._upload` / `_apiError`）：
+
+| 情况 | 处理 |
+| ---- | ---- |
+| 网络错误（init / HEAD / commit） | `pending`（保留 `upload_id` 以便续传）+ 退避 2、4、8… 秒（≤ 5 分钟）并调用 `LfbClient.reconnect`，重连失败则本次停止；计入 `errors`，连续 5 次 → `error`（30 分钟后自动回到 `pending`） |
+| PUT 连接错误 | 先 `HEAD` 取服务端偏移续传（服务端提前拒绝后断开也属此类），按 409 计次、不计入 `errors`、不重连；同一文件 409 / 连接错误合计超过 3 次，或 `HEAD` 也是网络错误 → 按上一行；`HEAD` 404 → 按会话 404 |
+| `409 OFFSET_MISMATCH` | 按响应 `offset` 续传；连续 3 次以上 → 退避重试 |
+| commit `500` / `503` / 网络错误 | **保留 `upload_id`**（服务端保留已收全的临时文件，6.4）；退避后先 `HEAD` 确认 `offset = size` 再 commit，不重新 PUT；`503` 另本次停止 |
+| `422 CHECKSUM_MISMATCH` | `error`、清会话（服务端已删）；`checksum_fails` + 1，同一内容第 2 次 → 熔断（9.6） |
+| 其他 `400` | `error`、清会话 |
+| `400 BAD_NAME`（含 248+ 字符等超长名）、名字含 `\` 时的 `400 BAD_PATH` | `kept`（“电脑不支持的文件名”） |
+| 会话 `404`（HEAD / PUT / commit） | 清会话重新 init 一次（命中秒传或会话复用）；重新 init 后会话接口仍 `404` → 文件回 `pending` 退避重试（计入 `errors`），**不暂停任务** |
+| init `404` / `403` / `507` | 任务暂停（需用户点“继续”） |
+| `503` / `429` | 本次停止，文件 `pending` |
+| `401` | 全部停止 |
+| 5xx / 无法识别的响应 | 退避重试 |
+
+- 取消会话（6.4a，`SyncEngine.cancelSession`，失败忽略）：扫描发现本地文件被删除或 size/mtime 变化而丢弃会话（`ScanStats.dropped`）、上传前复核发现文件已变 / 已不在、读取手机文件失败、用户“重试 / 重新上传”（`SyncController.requeue`）、移除任务（`SyncController.removeTask`，先取会话再删记录）。服务端 init 也会清理同 src 的旧会话，其余 24 小时过期。
+- 超时（`LfbClient`）：init / commit / verify 都可能全量读盘算 sha256，统一 10 分钟（`syncHashTimeout`）；PUT 为**空闲超时** 60 秒——请求体按 64 KiB 分段按需发送（受连接背压），每发出一段或收到响应都重新计时，超时以 `abortTrigger` 中止请求；块大小 8 MiB（服务端只排空 ≤ 32 MiB 的请求体，6.2）。
+- 回执 `mtime` 可能不等于手机 mtime（服务端钳位、FAT 精度、设时间失败）：App 不解析也不比较回执 `mtime`，本地增量判断只用扫描时记录的 size / mtime。
 - App 被杀、重启：`uploading` 先 `GET /api/sync/upload/{id}` 续传；查询失败回到 `pending`（重新 init，有秒传与会话复用兜底）。
 - 模式切换（`SyncDb.setMode`）：删除 → 保留：先改任务模式，再把所有 `uploaded` / `waiting_delete` 改 `kept`（`reason` 为空）并清除全部 `del_eligible`；删除函数在写日志前后都会重读任务模式，改为保留后不会再删。保留 → 删除：只对此后上传的文件生效，之前已是 `kept` 的文件不纳入删除（已定）。删除模式下改宽限天数：等待中的文件按 `verified_at + 新天数` 重算到期时间。
 - `deleted` 的文件若之后在原路径又出现同名文件 → 按新文件处理。
@@ -501,7 +525,7 @@ stateDiagram-v2
 
 | 触发 | 范围 | P4 实现 |
 | ---- | ---- | ---- |
-| verify（首次或删除前）返回 `mismatch`；回执 sha256 / size 与本地不一致；同一文件 `422 CHECKSUM_MISMATCH` 第 2 次 | 该任务 | 已实现 |
+| verify（首次或删除前）返回 `mismatch`；回执 sha256 / size 与本地不一致；同一文件 `422 CHECKSUM_MISMATCH` 第 2 次 | 该任务 | 已实现（422 用单独的 `checksum_fails` 计数，不与网络错误等共用 `errors`） |
 | 删除前重算本地 sha256 与上传时不一致（size、mtime 未变） | 该任务 | 已实现（R4） |
 | 最近 50 次 verify 中 `mismatch` / `missing` / `unknown` 超过 5 次（`offline`、`error`、请求失败不计） | 该任务 | 已实现（`sync_verify`，阈值 `SyncDeleter.maxVerifyFailures = 5`） |
 | `507 INSUFFICIENT_STORAGE` | 该任务（上传也暂停，删除仍需手动恢复） | 已实现（上传仍按 P2 暂停，需点“继续”） |
@@ -529,19 +553,21 @@ stateDiagram-v2
 | 单实例 | 租约表 `sync_leases(task_id, owner, expires_at)`（`sync.db` v2）：每个执行者（前台控制器 `ui-*`、后台运行 `bg-*`）在运行 / 刷新索引前取该任务的租约，有效期 2 分钟、每 30 秒心跳续期，过期可被接管；续期失败（已被接管）→ 在块之间安全停止。获取 / 续期 / 释放都是单条 `UPDATE`（不用 UPSERT：minSdk 24 的系统 SQLite 为 3.9），获取时同时检查全部执行者合计的有效租约 < 2（9.2 并发上限）。同一进程的两个引擎经 sqflite 共用一个原生连接（`SqflitePlugin` 静态表），后台以 `rollbackActiveTransactionOnOpen: false` 打开且不 close；同步代码不跨引擎使用事务 |
 | 播放 | 本 App 播放页活跃时（`playbackActive`，进入置真、退出置假；原生 `SyncBridge` 转告后台引擎）暂停上传：前台在块之间停下、播放结束立即再触发；后台在块之间停下并等待（最长 30 分钟，超过则结束本次），播放结束后续传。电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定 |
 | 仅 Wi-Fi | `wifi_only` 已生效（前台、后台都遵守）：需有非 VPN 的 Wi-Fi / 有线网络且不按流量计费（`NET_CAPABILITY_NOT_METERED`，手机热点不算，与 `UNMETERED` 一致）；不满足时前台在任务卡片显示原因（“仅 Wi-Fi：当前没有连接 Wi-Fi”等），后台记入结果。新建任务与任务详情可开关 |
-| P2 前台手动 | 点“立即同步”→ 扫描 → 上传 → 仍有文件等待稳定或退避时每 60 秒（或退避到期）再扫；App 退到后台（`AppLifecycleListener.onHide`）→ 在块之间安全停止，`uploading` 与会话保留，下次先 HEAD 续传。全部任务合计最多 2 个同时运行，每任务 1 个文件（P3 起还受租约约束） |
+| P2 前台手动 | 点“立即同步”→ 扫描 → 上传本轮已就绪的文件后**结束**（不在控制器里循环等待：仍在等待稳定 / 退避的文件由 `SyncForeground` 下一次 60 秒定时触发处理，避免一直写入的文件让任务永不结束、占住并发名额并持续续租约）；App 退到后台（`AppLifecycleListener.onHide`）→ 在块之间安全停止，`uploading` 与会话保留，下次先 HEAD 续传。全部任务合计最多 2 个同时运行，每任务 1 个文件（P3 起还受租约约束） |
+| 用户停止 | 任务卡“停止”（以及暂停、移除）为**用户停止**：定时触发（`start(auto: true)`）跳过该任务，直到用户点“立即同步”或 App 回到前台（`SyncForeground._onShow` → `clearUserStops`）；退到后台、播放、授权失效等**系统停止**（`stopAll`）不影响之后的定时触发 |
+| 刷新与上传 | 同一任务的上传与刷新索引互斥（`refreshIndex` 在第一个 `await` 之前置 `refreshing`）；每次执行（一次上传运行 / 一次刷新）用独立的租约持有者（`<控制器 owner>-<序号>`），不会重入或误释放对方的租约；`stopAll` / `dispose` 也停止刷新（扫描与 manifest 分页之间检查，停止后不再对账） |
 
 ### 9.8 刷新索引与对账
 
 “刷新索引”（任务菜单）：
 
-1. 全量扫描任务文件夹，size/mtime 变化的重新观察、重算哈希；本地已不存在的文件记录：`deleted` 保留，其他状态删除记录（手机文件已不在，无可删）。
-2. 分页拉取 `/api/sync/manifest?share=&src=<任务文件夹>`。
+1. 全量扫描任务文件夹，size/mtime 变化的重新观察、重算哈希；本地已不存在的文件记录：`deleted` 保留，其他状态删除记录（手机文件已不在，无可删）；因此丢弃的上传会话通知服务端取消（6.4a）。
+2. 分页拉取 `/api/sync/manifest?share=`，**不带 `src` 过滤**：服务端秒传会复用本设备同片库同 sha256 的任意旧记录（`src` 可能在别的文件夹，6.1 第 3 步），按 `src` 过滤会把这些文件误报为异常（删除模式下还会熔断）。
 3. 对账：
-   - 本地 `pending` / `error`，manifest 中有同 sha256 记录 → 直接 `uploaded`（等同秒传，删除仍需 verify）。
-   - 本地 `uploaded` / `verified` / `waiting_delete`，manifest 中无对应 `itemId` 或 sha256 不同 → 熔断（9.6），这些文件改 `kept`。
-   - 本地记录丢失（重装 App）：按 manifest 恢复为 `uploaded`；删除模式下重新走 verify 与宽限期（`delete_after` 从此刻重新计算）。
-4. 对账结果显示：一致 x 个、新发现 y 个、异常 z 个（可展开）。
+   - 本地 `pending` / `error`，manifest 中有同 sha256、同 size 的记录 → **只计数，不改状态**：manifest 不检查落地文件是否还在 / 被改，交给正常 init，由服务端核对落地文件后秒传（文件已被移走则重新上传）。
+   - 本地 `uploaded` / `kept`（正常）/ `waiting_delete`，manifest 中无对应 `itemId` 或 sha256 / size 不同 → 改 `kept`（“电脑上没有对应的同步记录”），其中正在删除流程中的熔断（9.6）。
+   - 本地记录丢失（重装 App）：扫描作为新文件观察、入队，init 秒传得到回执（删除模式下重新走 verify 与宽限期）。
+4. 对账结果显示：一致 x 个、电脑上已有待确认 y 个、异常 z 个。
 
 ### 9.9 删除日志与取回
 

@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 
 import 'sync_db.dart';
@@ -50,7 +48,7 @@ class SyncController extends ChangeNotifier {
   /// 本 App 是否在播放视频；null 不暂停。
   final ValueListenable<bool>? playback;
 
-  /// 本控制器的租约持有者标识。
+  /// 本控制器的租约持有者前缀；每次执行另加序号（[_execOwner]）。
   final String owner;
   final Duration leaseTtl;
   final Duration heartbeat;
@@ -60,12 +58,13 @@ class SyncController extends ChangeNotifier {
 
   static const maxRunning = 2;
 
-  /// 仍有文件等待稳定或退避时，再次扫描的间隔（08 §9.7 前台每 60 秒轮询）。
-  static const poll = Duration(seconds: 60);
-
   final _runs = <int, TaskRun>{};
   final _stop = <int>{};
-  final _wakers = <int, Completer<void>>{};
+
+  /// 用户点了“停止”的任务：定时触发（`auto`）不再自动启动，直到用户“立即同步”
+  /// 或 App 回到前台（[clearUserStops]）。
+  final _userStopped = <int>{};
+  var _seq = 0;
   bool _disposed = false;
 
   TaskRun run(int taskId) => _runs.putIfAbsent(taskId, TaskRun.new);
@@ -78,13 +77,20 @@ class SyncController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// 立即同步：扫描、上传，仍有文件等待稳定时每 [poll] 再扫一次，直到没有待传文件或被停止。
-  /// 已达并发上限时返回 false。
-  Future<bool> start(int taskId) async {
+  /// 每次执行（一次上传运行 / 一次刷新索引）独立的租约持有者：同一控制器的两次执行
+  /// 不会重入同一租约，先结束的一方也不会释放另一方的租约。
+  String _execOwner() => '$owner-${++_seq}';
+
+  /// 立即同步：扫描、上传本轮已就绪的文件后结束；仍在等待稳定 / 退避的文件由下一次
+  /// 定时触发（[SyncForeground]，每 60 秒）再处理，不在这里循环等待（不占住并发名额）。
+  /// [auto] 为定时触发：用户已停止的任务跳过。已达并发上限时返回 false。
+  Future<bool> start(int taskId, {bool auto = false}) async {
     final r = run(taskId);
     if (r.running || r.refreshing) return true;
+    if (auto && _userStopped.contains(taskId)) return true;
     if (runningCount >= maxRunning) return false;
     _stop.remove(taskId);
+    _userStopped.remove(taskId);
     r
       ..running = true
       ..message = null
@@ -94,8 +100,9 @@ class SyncController extends ChangeNotifier {
     LeaseHolder? lease;
     bool playing() => playback?.value ?? false;
     try {
-      final first = await db.task(taskId);
-      final blocked = first == null ? null : await _blocked(first);
+      final task = await db.task(taskId);
+      if (task == null) return true;
+      final blocked = await _blocked(task);
       if (blocked != null) {
         r.message = blocked;
         return true;
@@ -103,7 +110,7 @@ class SyncController extends ChangeNotifier {
       lease = await LeaseHolder.acquire(
         db,
         taskId,
-        owner,
+        _execOwner(),
         clock: clock,
         ttl: leaseTtl,
         heartbeat: heartbeat,
@@ -114,61 +121,34 @@ class SyncController extends ChangeNotifier {
         return true;
       }
       final held = lease;
-      while (!_stop.contains(taskId)) {
-        final task = await db.task(taskId);
-        if (task == null) break;
-        final blocked = await _blocked(task);
-        if (blocked != null) {
-          r.message = blocked;
-          break;
-        }
-        final res = await engine.run(
-          task,
-          lease: held,
-          shouldStop: () => _stop.contains(taskId) || held.lost || playing(),
-          onProgress: (text, f) {
-            r
-              ..phase = text
-              ..fraction = f;
-            _notify();
-          },
-        );
-        if (held.lost) {
-          r.message = '后台正在同步这个文件夹';
-          break;
-        }
-        if (playing()) {
-          r.message = playbackPausedText;
-          break;
-        }
-        if (res.stop == SyncStop.all) {
-          r.message = res.message;
-          stopAll();
-          break;
-        }
-        if (res.stop != SyncStop.none) {
-          r.message = res.message;
-          break;
-        }
-        if (_stop.contains(taskId)) break;
+      if (_stop.contains(taskId)) return true;
+      final res = await engine.run(
+        task,
+        lease: held,
+        shouldStop: () => _stop.contains(taskId) || held.lost || playing(),
+        onProgress: (text, f) {
+          r
+            ..phase = text
+            ..fraction = f;
+          _notify();
+        },
+      );
+      if (held.lost) {
+        r.message = '后台正在同步这个文件夹';
+      } else if (playing()) {
+        r.message = playbackPausedText;
+      } else if (res.stop == SyncStop.all) {
+        r.message = res.message;
+        stopAll();
+      } else if (res.stop != SyncStop.none) {
+        r.message = res.message;
+      } else if (!_stop.contains(taskId)) {
         final c = await db.counts(taskId);
-        if (c.observing == 0 && c.waiting == 0) {
-          r.message = '已同步';
-          break;
-        }
-        var wait = poll;
-        final retry = await db.nextRetryAt(taskId);
-        if (retry != null) {
-          final ms = retry - DateTime.now().millisecondsSinceEpoch;
-          wait = Duration(milliseconds: ms.clamp(1000, poll.inMilliseconds));
-        }
-        r
-          ..phase = c.observing > 0
-              ? '等待 ${c.observing} 个文件写入完成（最后修改满 1 分钟才上传）'
-              : '稍后重试'
-          ..fraction = null;
-        _notify();
-        await _sleep(taskId, wait);
+        r.message = c.observing > 0
+            ? '等待 ${c.observing} 个文件写入完成（最后修改满 1 分钟才上传）'
+            : c.waiting > 0
+            ? '有 ${c.waiting} 个文件稍后重试'
+            : '已同步';
       }
     } on Object catch (e) {
       r.message = '同步出错：$e';
@@ -191,47 +171,58 @@ class SyncController extends ChangeNotifier {
     return probe == null ? null : wifiOnlyBlock(task, await probe());
   }
 
-  Future<void> _sleep(int taskId, Duration d) {
-    final c = Completer<void>();
-    _wakers[taskId] = c;
-    final t = Timer(d, () {
-      if (!c.isCompleted) c.complete();
-    });
-    return c.future.whenComplete(() {
-      t.cancel();
-      _wakers.remove(taskId);
-    });
-  }
-
-  /// 请求停止：当前块传完后停止，会话保留可续传。
+  /// 用户点“停止”：当前块传完后停止，会话保留可续传；之后定时触发不再自动启动该任务。
   void stop(int taskId) {
+    _userStopped.add(taskId);
     _stop.add(taskId);
-    final w = _wakers[taskId];
-    if (w != null && !w.isCompleted) w.complete();
   }
 
+  /// App 回到前台：用户停止的任务恢复定时触发。
+  void clearUserStops() => _userStopped.clear();
+
+  /// 系统停止（退到后台、播放、授权失效）：停止全部运行与刷新，不影响之后的定时触发。
   void stopAll() {
-    for (final id in _runs.keys.toList()) {
-      if (_runs[id]!.running) stop(id);
+    for (final MapEntry(key: id, value: r) in _runs.entries) {
+      if (r.running || r.refreshing) _stop.add(id);
     }
   }
 
-  /// 刷新索引（08 §9.8）。运行中的任务先停止再对账。
+  /// 移除任务：先停止，取消服务端仍在的上传会话（08 §6.4a，失败不影响），再删本地记录。
+  /// 不碰手机与电脑上的任何文件。
+  Future<void> removeTask(int taskId) async {
+    stop(taskId);
+    final ids = await db.uploadIds(taskId);
+    await db.removeTask(taskId);
+    for (final id in ids) {
+      await engine.cancelSession(id);
+    }
+  }
+
+  /// 用户“重试 / 重新上传”：从头上传，旧会话通知服务端取消。
+  Future<void> requeue(int taskId, String rel) async {
+    final old = (await db.file(taskId, rel))?.uploadId;
+    await db.requeue(taskId, rel);
+    await engine.cancelSession(old);
+  }
+
+  /// 刷新索引（08 §9.8）。与同一任务的上传互斥（运行中返回 null）；[stopAll] 也会停止它。
   Future<ReconcileResult?> refreshIndex(int taskId) async {
     final r = run(taskId);
     if (r.running || r.refreshing) return null;
-    final task = await db.task(taskId);
-    if (task == null) return null;
+    // 第一个 await 之前置位：紧接着的 start() 能看到
     r
       ..refreshing = true
       ..message = null;
+    _stop.remove(taskId);
     _notify();
     LeaseHolder? lease;
     try {
+      final task = await db.task(taskId);
+      if (task == null) return null;
       lease = await LeaseHolder.acquire(
         db,
         taskId,
-        owner,
+        _execOwner(),
         clock: clock,
         ttl: leaseTtl,
         heartbeat: heartbeat,
@@ -241,8 +232,10 @@ class SyncController extends ChangeNotifier {
         r.message = '后台或其他文件夹正在同步，稍后再试';
         return null;
       }
+      final held = lease;
       final res = await engine.refreshIndex(
         task,
+        shouldStop: () => _stop.contains(taskId) || held.lost,
         onProgress: (text, f) {
           r.phase = text;
           _notify();
@@ -250,7 +243,7 @@ class SyncController extends ChangeNotifier {
       );
       r.message =
           res.error ??
-          '对账完成：一致 ${res.consistent} 个，新发现 ${res.found} 个，异常 ${res.anomalies} 个';
+          '对账完成：一致 ${res.consistent} 个，电脑上已有待确认 ${res.found} 个，异常 ${res.anomalies} 个';
       return res;
     } finally {
       await lease?.release();

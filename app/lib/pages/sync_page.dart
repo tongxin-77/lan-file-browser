@@ -622,7 +622,7 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
   }
 
   Future<void> _retry(SyncFile f) async {
-    await widget.db.requeue(f.taskId, f.rel);
+    await widget.controller.requeue(f.taskId, f.rel);
     await _load();
   }
 
@@ -648,8 +648,7 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
       ),
     );
     if (ok != true) return;
-    widget.controller.stop(widget.task.id);
-    await widget.db.removeTask(widget.task.id);
+    await widget.controller.removeTask(widget.task.id);
     if (mounted) Navigator.of(context).pop();
   }
 

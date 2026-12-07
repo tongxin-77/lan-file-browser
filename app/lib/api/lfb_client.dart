@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -327,6 +328,8 @@ class LfbClient {
     }
   }
 
+  /// [idle] 非空时（仅用于 [bytes] 上传）为空闲超时：请求体分段发送，
+  /// 超过 [idle] 没有发出新的一段、也没收到响应才算超时（低速链路不因整块耗时长而失败）。
   Future<http.Response> _send(
     String method,
     String path, {
@@ -335,24 +338,42 @@ class LfbClient {
     Object? body,
     List<int>? bytes,
     Duration? timeout,
+    Duration? idle,
   }) async {
-    final req = http.Request(method, _uri(path, query));
+    final url = _uri(path, query);
+    final http.BaseRequest req;
+    _Watchdog? dog;
+    if (bytes != null && idle != null) {
+      final w = dog = _Watchdog(idle);
+      req = _ChunkedRequest(method, url, bytes, w.kick, w.expired);
+    } else {
+      final r = http.Request(method, url);
+      if (bytes != null) {
+        r.bodyBytes = bytes;
+      } else if (body != null) {
+        r.headers['Content-Type'] = 'application/json';
+        r.body = jsonEncode(body);
+      }
+      req = r;
+    }
+    if (bytes != null) req.headers['Content-Type'] = 'application/octet-stream';
     if (token != null) req.headers['Authorization'] = 'Bearer $token';
     final v = vault;
     if (v != null) req.headers['X-Vault'] = v.session;
     if (headers != null) req.headers.addAll(headers);
-    if (bytes != null) {
-      req.headers['Content-Type'] = 'application/octet-stream';
-      req.bodyBytes = bytes;
-    } else if (body != null) {
-      req.headers['Content-Type'] = 'application/json';
-      req.body = jsonEncode(body);
-    }
     final http.Response res;
     try {
-      final streamed = await _http.send(req).timeout(timeout ?? this.timeout);
-      res = await http.Response.fromStream(streamed)
-          .timeout(timeout ?? this.timeout);
+      if (dog != null) {
+        res = await dog.guard(() async {
+          final streamed = await _http.send(req);
+          dog!.kick();
+          return http.Response.fromStream(streamed);
+        });
+      } else {
+        final streamed = await _http.send(req).timeout(timeout ?? this.timeout);
+        res = await http.Response.fromStream(streamed)
+            .timeout(timeout ?? this.timeout);
+      }
     } on TimeoutException {
       throw const NetworkException('连接超时，请确认电脑已开机且在同一网络');
     } on SocketException {
@@ -447,6 +468,9 @@ class LfbClient {
 
   // ---- 手机文件夹同步（08 §6；仅 Bearer，不走 ?t=） ----
 
+  /// 服务端要全量读文件算 sha256 的同步请求（init / commit / verify）的超时。
+  static const syncHashTimeout = Duration(minutes: 10);
+
   /// `POST /api/sync/init`：秒传时 [SyncInit.receipt] 非空，否则返回会话与偏移。
   Future<SyncInit> syncInit({
     required String share,
@@ -459,6 +483,8 @@ class LfbClient {
     final res = await _send(
       'POST',
       '/api/sync/init',
+      // 服务端可能要全量读取同名文件算 sha256（08 §6.1 第 5 步），与 commit / verify 一致
+      timeout: syncHashTimeout,
       body: {
         'share': share,
         'path': path,
@@ -473,13 +499,19 @@ class LfbClient {
 
   /// `PUT /api/sync/upload/{id}?offset=n`，返回服务端新的已收字节。
   /// 偏移不一致时抛 `409 OFFSET_MISMATCH`（[ApiException.offset] 为服务端已收字节）。
-  Future<int> syncPut(String uploadId, int offset, List<int> bytes) async {
+  /// 超时按“空闲”计：[idle] 内没有发送进展才算超时（08 §6.2）。
+  Future<int> syncPut(
+    String uploadId,
+    int offset,
+    List<int> bytes, {
+    Duration idle = const Duration(seconds: 60),
+  }) async {
     final res = await _send(
       'PUT',
       '/api/sync/upload/${Uri.encodeComponent(uploadId)}',
       query: {'offset': '$offset'},
       bytes: bytes,
-      timeout: const Duration(seconds: 60),
+      idle: idle,
     );
     return (_json(res)['offset'] as num).toInt();
   }
@@ -497,12 +529,18 @@ class LfbClient {
     return v;
   }
 
+  /// `DELETE /api/sync/upload/{id}`（08 §6.4a）：放弃该会话，释放服务端名额与空间占用。
+  /// 会话不存在也成功（幂等）；失败抛出，调用方可忽略（服务端会过期清理）。
+  Future<void> syncCancel(String uploadId) async {
+    await _send('DELETE', '/api/sync/upload/${Uri.encodeComponent(uploadId)}');
+  }
+
   /// `POST /api/sync/upload/{id}/commit`：服务端全量校验后落地，返回回执。
   Future<SyncReceipt> syncCommit(String uploadId) async {
     final res = await _send(
       'POST',
       '/api/sync/upload/${Uri.encodeComponent(uploadId)}/commit',
-      timeout: const Duration(minutes: 10), // 服务端全量 sha256，大文件较慢
+      timeout: syncHashTimeout, // 服务端全量 sha256，大文件较慢
     );
     final r = _json(res)['receipt'];
     if (r is! Map) {
@@ -528,7 +566,7 @@ class LfbClient {
             {'itemId': i.itemId, 'size': i.size, 'sha256': i.sha256},
         ],
       },
-      timeout: const Duration(minutes: 10), // 服务端全量 sha256，大文件较慢
+      timeout: syncHashTimeout, // 服务端全量 sha256，大文件较慢
     );
     final list = _json(res)['items'];
     if (list is! List) {
@@ -664,4 +702,77 @@ class VaultAccess {
   const VaultAccess(this.session, this.shareIds);
   final String session;
   final Set<String> shareIds;
+}
+
+/// 空闲超时：[kick] 表示有进展；超过 [idle] 没有进展时 [guard] 以 [TimeoutException] 结束。
+class _Watchdog {
+  _Watchdog(this.idle);
+
+  final Duration idle;
+  final _expired = Completer<void>();
+  Timer? _timer;
+
+  /// 超时或 [guard] 结束时完成（用作请求的中止信号）。
+  Future<void> get expired => _expired.future;
+
+  void kick() {
+    _timer?.cancel();
+    if (_expired.isCompleted) return;
+    _timer = Timer(idle, () {
+      if (!_expired.isCompleted) _expired.complete();
+    });
+  }
+
+  Future<T> guard<T>(Future<T> Function() body) async {
+    kick();
+    try {
+      final run = body();
+      final done = await Future.any<Object?>([
+        run.then((v) => (v,)),
+        _expired.future,
+      ]);
+      if (done is (T,)) return done.$1;
+      run.ignore(); // 请求已由 abortTrigger 中止，结果丢弃
+      throw TimeoutException('上传无进展', idle);
+    } finally {
+      _timer?.cancel();
+      if (!_expired.isCompleted) _expired.complete();
+    }
+  }
+}
+
+/// 请求体按 64 KiB 分段按需产出（受连接背压），每产出一段回调 [onProgress]；
+/// [abortTrigger] 完成时中止请求（空闲超时）。
+class _ChunkedRequest extends http.BaseRequest with http.Abortable {
+  _ChunkedRequest(
+    super.method,
+    super.url,
+    this._bytes,
+    this._onProgress,
+    this.abortTrigger,
+  ) {
+    contentLength = _bytes.length;
+  }
+
+  final List<int> _bytes;
+  final void Function() _onProgress;
+
+  @override
+  final Future<void>? abortTrigger;
+
+  static const _piece = 64 << 10;
+
+  @override
+  http.ByteStream finalize() {
+    super.finalize();
+    return http.ByteStream(_pieces());
+  }
+
+  Stream<List<int>> _pieces() async* {
+    for (var i = 0; i < _bytes.length; i += _piece) {
+      _onProgress();
+      yield _bytes.sublist(i, min(i + _piece, _bytes.length));
+    }
+    _onProgress();
+  }
 }

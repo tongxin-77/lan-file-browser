@@ -47,21 +47,52 @@ class FakeSyncServer {
       final j = jsonDecode(req.body) as Map<String, dynamic>;
       initBodies.add(j);
       final size = j['size'] as int, sha = j['sha256'] as String;
-      final same = items.where((i) => i.sha256 == sha && i.size == size);
+      final src = j['src'] as String, path = '$deviceDir/${j['path']}';
+      // 5.2：按 / 与 \ 分段有 . / .. → BAD_PATH；段内含反斜杠、过长（加编号余量）→ BAD_NAME
+      if ((j['path'] as String)
+          .split(RegExp(r'[/\\]'))
+          .any((s) => s == '.' || s == '..')) {
+        return error(400, 'BAD_PATH');
+      }
+      final segs = path.split('/');
+      if (segs.any((s) => s.contains(r'\') || s.length + 7 > 255)) {
+        return error(400, 'BAD_NAME');
+      }
+      // 6.1 第 2 步：同 src、同期望路径但内容不同的旧会话已被 App 丢弃 → 清理
+      sessions.removeWhere(
+        (_, s) =>
+            s.src == src &&
+            s.path == path &&
+            (s.size != size || s.sha256 != sha),
+      );
+      // 6.1 第 3 步：秒传须落地文件仍在且大小一致（廉价检查）
+      final same = items.where(
+        (i) => i.sha256 == sha && i.size == size && i.disk?.length == size,
+      );
       if (same.isNotEmpty) {
         return json({'exists': true, 'receipt': same.first.receipt});
       }
+      // 6.1 第 4 步：同 path / size / sha256 的会话复用
+      for (final MapEntry(key: id, value: s) in sessions.entries) {
+        if (s.path == path && s.size == size && s.sha256 == sha) {
+          return json({
+            'exists': false,
+            'uploadId': id,
+            'offset': s.received.length,
+          });
+        }
+      }
       final id = 'u${_next++}';
-      sessions[id] = FakeSession(
-        path: '$deviceDir/${j['path']}',
-        src: j['src'] as String,
-        size: size,
-        sha256: sha,
-      );
+      sessions[id] = FakeSession(path: path, src: src, size: size, sha256: sha);
       return json({'exists': false, 'uploadId': id, 'offset': 0});
     }
     final m = RegExp(r'^/api/sync/upload/([^/]+)(/commit)?$').firstMatch(p);
     if (m != null) {
+      // 6.4a：取消会话，不存在也 204（幂等）
+      if (req.method == 'DELETE' && m[2] == null) {
+        sessions.remove(m[1]);
+        return http.Response('', 204);
+      }
       final s = sessions[m[1]];
       if (s == null) return error(404, 'NOT_FOUND');
       if (m[2] != null) {
