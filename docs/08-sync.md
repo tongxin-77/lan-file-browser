@@ -1,0 +1,633 @@
+# 08 · 手机文件夹后台同步到电脑（单向）
+
+> 范围：手机 App 把手机上的文件夹（如 `DCIM/Camera`、`Download`）单向、后台上传到电脑上某个片库，可选在确认电脑上已有正确副本后删除手机文件以腾出空间。
+> 依赖：鉴权与断线重连见 [01-connection.md](01-connection.md)；虚拟路径、路径安全三层、权限顺序、错误格式、`/api/upload` 见 [03-file-api.md](03-file-api.md)（§2、§3、§4.9、§7）；加密片库见 [04-vault.md](04-vault.md)；超时见 [05-playback.md](05-playback.md) §3.3；临时文件 + 校验 + 重名规则沿用 [06-organizer.md](06-organizer.md) §7 与 `server/internal/organize/copy.go`。
+> 不含：实现代码；双向同步；电脑 → 手机方向的同步。
+
+## 1. 目标与边界
+
+| 项 | 设计 |
+| ---- | ---- |
+| 方向 | **单向**：手机 → 电脑。任何一端的删除都不传播到另一端 |
+| 目标 | 电脑上的某个片库（管理页已开启“从手机上传” `perms.upload`）；加密片库（04）不能作为目标 |
+| 落地位置 | `<片库根>/<设备目录>/<手机文件夹名>/<保持原相对路径>`，例：`照片备份/小米 14/Camera/2026/IMG_0001.jpg`。`<设备目录>` 由**服务端强制**加在前面，客户端只传 `<手机文件夹名>/<相对路径>`，写不到前缀之外（5.2） |
+| 来源 | 手机上任意文件夹内的全部文件（含子目录），跳过规则见 9.2 |
+| 手机文件处理 | 每个同步任务单独选：**保留**（默认）/ **确认后删除**（宽限期 0–N 天，默认 7 天）。由保留改为确认后删除时，只对之后上传的文件生效（9.4） |
+| 实时性 | App 在前台时监听变化、近实时上传；后台由 WorkManager 周期任务（≥ 15 分钟）触发；默认仅 Wi-Fi 且电脑可达时运行（任务内可关闭“仅 Wi-Fi”，但电脑在局域网内，移动数据下通常不可达） |
+| 手动 | “立即同步”；“刷新索引”：重新全量扫描手机并与服务端清单对账（9.8） |
+| 平台 | 只做 Android；手机文件访问用“全部文件访问权限”（`MANAGE_EXTERNAL_STORAGE`），App 为自装 APK，不上架商店 |
+
+## 2. 术语
+
+| 术语 | 含义 |
+| ---- | ---- |
+| 片库 / share | 管理页中的共享文件夹，接口中以 `shareId` 标识（03 §1） |
+| 加密片库 / vault | 04 中开启了密码锁的片库 |
+| 同步任务 / task | 手机上的一条配置：手机文件夹 → 某台电脑的某个片库，含处理方式、宽限天数 |
+| 落地文件 | 服务端 commit 成功后片库中的最终文件 |
+| 回执 / receipt | commit 成功后服务端返回的 `{itemId, path, size, sha256, mtime}`，`path` 为落地文件的**片库内**相对路径（含设备目录前缀） |
+| 设备目录 | 片库根下属于某台手机的一级目录，服务端在该设备首次同步到该片库时生成并记入 `sync_dirs`（5.2） |
+| 同步记录 | 服务端表 `sync_items` 的一行，对应一个回执 |
+| 删除前确认 / verify | 手机删除某文件前，服务端在磁盘上重新全量读取落地文件、计算 sha256 并比对（第 4 节 R3） |
+| 熔断 | 发现异常时停止某任务（或全部任务）的删除，只继续上传，需用户手动恢复（9.6） |
+
+## 3. 总体流程
+
+```mermaid
+sequenceDiagram
+    participant A as App(手机)
+    participant S as 服务端
+    participant D as 片库磁盘
+    A->>A: 扫描文件夹, 稳定后计算 sha256, 入队
+    A->>S: POST /api/sync/init {share, path(文件夹名/相对路径), size, sha256, mtime}
+    alt 已有同内容记录(秒传)
+        S-->>A: {exists: true, receipt}
+    else 新文件
+        S->>D: 写 sync_uploads 会话, 建 .lfb-upload-<随机>
+        S-->>A: {uploadId, offset}
+        loop 分块
+            A->>S: PUT /api/sync/upload/{id}?offset=n (原始字节)
+            S->>D: 追加写入
+        end
+        A->>S: POST /api/sync/upload/{id}/commit
+        S->>D: fsync → 全量 sha256 → 大小 → 不覆盖原子改名 → 写 sync_items
+        S-->>A: receipt
+    end
+    A->>A: 状态 uploaded; 保留模式到此结束
+    Note over A,S: 仅“确认后删除”模式
+    A->>S: POST /api/sync/verify {items}
+    S->>D: 重新全量读取落地文件算 sha256
+    S-->>A: ok / mismatch / missing ...
+    A->>A: 宽限期满 → 本地复核 → 再次 verify → File.delete → 写删除日志
+```
+
+## 4. 核心原则：文件很重要，宁可不删，绝不误删
+
+以下每条都是**硬规则**，必须有对应自动测试（第 11 节编号对应）。实现与本节冲突时以本节为准。
+
+| # | 规则 | 可测试的判定 |
+| ---- | ---- | ---- |
+| R1 | **单向、不传播删除**：电脑上删除/移走落地文件不删除手机文件；手机上删除文件不删除电脑文件；同步接口**没有任何删除或覆盖能力** | 服务端同步路由中不存在删除/覆盖已有文件的代码路径；手机删除文件后服务端记录与文件不变 |
+| R2 | **commit 成功条件**（全部满足才返回回执，任一步失败返回错误并删除临时文件）：① 临时文件 `.lfb-upload-<随机>` 已写完；② `fsync`；③ 重新**全量**读取临时文件计算 sha256，与客户端声明一致；④ 大小与声明一致；⑤ 不覆盖地原子改名到最终名（重名加 ` (1)`…；同名且同 sha256 视为已存在，不再落地第二份）；⑥ 写入 `sync_items` 成功 | 每一步注入失败，均无回执、无落地文件、无临时文件残留、无 `sync_items` 行 |
+| R3 | **删除前确认（每文件、每次删除前都做，不可跳过、不可缓存）**：手机调用 `/api/sync/verify`；服务端按 `sync_items` 找到落地文件，在磁盘上**重新全量读取**计算 sha256，与记录的 sha256、手机本地 sha256 三者一致且大小一致才返回 `ok`；文件被移走 / 改名 / 修改 / 片库离线 / 无记录 → 非 `ok`，手机不删并提示 | 服务端不得用缓存或 mtime 短路；App 端删除函数的唯一入口要求传入本次 verify 的 `ok` 结果，且该结果时间戳晚于本次删除流程开始 |
+| R4 | **删除前本地复核**：删除当刻本地文件的 size、mtime 与计算 sha256 时一致，否则不删，回到 `pending` 重新上传 | 在 verify 与 delete 之间修改本地文件 → 不删除、状态 `pending` |
+| R5 | **稳定性门槛**：文件最后修改超过 N 秒（默认 60 秒）且两次扫描（间隔 ≥ N 秒）大小、mtime 都不变才入队（防正在录制 / 下载） | 正在增长的文件不入队 |
+| R6 | **服务端只新增不覆盖**：已存在的文件永不被替换、截断或改名 | 同名不同内容 → 落地为 `name (1).ext`，原文件字节不变 |
+| R7 | **宽限期**：确认后等待宽限期满；删除当刻**仍要再做一次** R3 与 R4 | 宽限期内电脑文件被删 → 到期时 verify 失败 → 不删 |
+| R8 | **只往“保留”方向退**：任何异常（网络、超时、5xx、解析失败、状态未知、App 被杀）都不得使文件进入删除；状态机中只有 `waiting_delete → deleted` 一条删除边，且只在 R3、R4 当场通过时走 | 状态机属性测试：随机注入错误，`deleted` 只出现在 R3+R4 都通过的路径上 |
+| R9 | **熔断**：出现哈希不一致、verify 失败率异常、磁盘空间不足、对账数量对不上等 → 该任务（或全局）停止删除，只上传，发通知，需用户手动恢复（9.6） | 触发条件各一个用例，触发后不再有删除调用 |
+| R10 | **空间预检**：服务端接收前（init、每次 PUT）检查片库所在卷剩余空间，需预留余量，不足返回 `507 INSUFFICIENT_STORAGE` | 剩余空间不足时 init 失败、不建临时文件 |
+| R11 | **删除日志**：每次删除前先写本地删除日志（原路径、片库、落地路径、sha256、时间），写日志失败则不删 | 日志写入失败 → 不删除 |
+| R12 | **电脑侧删除仍走回收站**：落地文件就是片库内的普通文件，经 `/api/delete` 删除时照常移入回收站（03 §4.10） | 沿用 03 现有测试 |
+| R13 | **删除失败不补救**：手机删除用 `java.io.File.delete()`；返回失败只记录（状态 `kept`，原因“删除失败”），不重试删除，也不做重命名、移动、截断等任何其他操作 | 模拟 `delete()` 返回 false → 文件原样、状态 `kept` |
+
+## 5. 片库与权限
+
+### 5.1 目标片库的条件
+
+| 条件 | 不满足时 |
+| ---- | ---- |
+| 片库存在且对本设备可见（`devices` 为空或含本设备） | `404 NOT_FOUND`，App 该任务暂停（“电脑上的片库不可用”） |
+| 不是加密片库（`vault == nil`） | `404 NOT_FOUND`（与不存在一致，**即使带 `X-Vault` 也一样**：锁定时完全隐藏与后台同步冲突，04 §1） |
+| 片库路径在线 | `503 SHARE_OFFLINE`，暂停并稍后自动重试 |
+| `perms.upload` 开启 | `403 FORBIDDEN`，暂停（“电脑已关闭上传权限”） |
+
+- 片库被移除、断开、upload 关闭、设为加密片库、对本设备不可见 → 同步**暂停**，手机文件一律不删（R8）；条件恢复后自动继续（`404` 需用户在任务里重新选片库或点“重试”）。
+- App 新建任务时，片库列表取 `/api/shares` 中 `perms.upload == true && status == ok` 的条目（`/api/shares` 本就不返回加密片库）。
+
+### 5.2 落地路径
+
+落地路径 = `<设备目录>/<客户端路径>`，**前缀由服务端强制**：客户端只传 `<手机文件夹名>/<相对路径>`，服务端拼上本设备在该片库的设备目录，客户端无法写到设备目录之外（也写不进其他手机的设备目录）。
+
+| 段 | 来源 | 规则 |
+| ---- | ---- | ---- |
+| `<设备目录>` | **服务端生成**：该设备首次同步到该片库时（首个 `init`），取配对时的设备名做 Windows 文件名合法化，记入 `sync_dirs(device_id, share_id)` 固定下来；**之后设备改名不影响已有目录** | 合法化：`: < > " \| ? * \ /` 与控制字符替换为 `_`；去掉结尾的点与空格、开头的点；仍不合 03 §2.2（如 `CON`）时前面加 `_`；为空或命中“始终隐藏”名单时用 `手机`。同一片库内与其他设备的目录重名（大小写不敏感）时加 ` (1)`、` (2)`…；与片库中已有的非同步文件夹同名不特殊处理（只新增不覆盖，R6） |
+| `<手机文件夹名>` | App 取所选手机文件夹的最后一段，可在任务里修改 | App 按左栏同样规则合法化后再发送 |
+| 相对路径 | 文件相对所选文件夹的路径 | **不替换**：服务端拒绝后该文件留在手机上（`kept`，原因“电脑不支持的文件名”），永不删除 |
+
+服务端对客户端路径的校验（任一不满足即拒绝，不创建任何文件或目录）：
+
+| 情况 | 响应 |
+| ---- | ---- |
+| 空、以 `/` 或 `\` 开头、含空段，或任一段（按 `/` 与 `\` 分）为 `.`、`..`；非法 UTF-8；总长 > 4096 字节；少于 2 段（必须是“文件夹名/文件”） | `400 BAD_PATH`（穿越、绝对路径、逃出前缀的尝试都在此） |
+| 任一段（按 `/` 分）含 `\`，或不过 `fsx.ValidRel`（`: < > " \| ? *`、控制字符、设备名、尾点 / 尾空格、> 255 字符），或以 `.` 开头，或命中“始终隐藏”名单（03 §2.4，含 `.lfb-upload-*`） | `400 BAD_NAME`（Windows 不支持或落地后不可见的文件名；App 把文件留在手机上不删，提示“电脑不支持的文件名”） |
+
+写入时（建目录、建临时文件、改名）路径上任一已存在的段是符号链接 / 目录联接 → `404 NOT_FOUND`：同步只写真实目录，不跟随任何链接（比读取的 03 §2.3 更严）。
+
+## 6. 服务端接口
+
+通用：
+
+- 鉴权**仅** `Authorization: Bearer <token>`；同步接口**不加入** `?t=` 白名单（03、01 §3.3）。
+- 每个请求的检查顺序沿用 03 §3：token 无效 `401` → 片库不存在 / 不可见 / 是加密片库 `404` → 离线 `503` → 路径校验（5.2）`400 BAD_PATH` / `400 BAD_NAME` → 无 `upload` 权限 `403`。带 `uploadId` 的接口先按会话找到片库，再按同样顺序检查。
+- 会话（`uploadId`）、记录（`itemId`）都绑定设备：其他设备的 `uploadId` 一律 `404`，与不存在相同；其他设备的 `itemId` 在 verify 中为 `unknown`、manifest 中不出现（与不存在相同）。
+- 请求、响应均为 JSON（PUT 的请求体除外）；`mtime` 为 Unix 毫秒；`sha256` 为小写十六进制 64 字符，格式不符 `400 BAD_PATH`。
+
+### 6.1 POST /api/sync/init
+
+请求：
+
+```json
+{"share":"k3f9q2ma","path":"Camera/2026/IMG_0001.jpg","src":"/storage/emulated/0/DCIM/Camera/2026/IMG_0001.jpg","size":5436242,"sha256":"…","mtime":1732252800123}
+```
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `path` | 客户端路径 `<手机文件夹名>/<相对路径>`（5.2）；服务端拼上设备目录得到期望落地路径（如 `小米 14/Camera/2026/IMG_0001.jpg`），实际可能因重名变为 `… (1).jpg` |
+| `src` | 手机上的源路径，仅用于记录与对账（manifest），服务端不解析（≤ 4096 字节） |
+| `size` | ≥ 0；0 字节文件 init 后直接 commit |
+
+处理顺序：
+
+1. 检查（见通用）。
+2. 取本设备在该片库的设备目录（`sync_dirs`），没有则按 5.2 生成并记录。
+3. **秒传**：本设备在该片库存在 `sync_items` 记录，其 `sha256`、`size` 与请求一致，且落地文件存在、大小一致、mtime 与记录一致（廉价检查，不读内容）→ 返回 `200 {"exists":true,"receipt":{…}}`。不新增记录（源路径不同也复用同一落地文件，回执中 `path` 为该记录的落地路径）。
+4. 期望路径上已有同名文件且大小一致 → 全量计算其 sha256，一致 → 补写一条 `sync_items`，返回 `exists`（电脑上原本就有同内容同名文件）。
+5. 本设备有同 `path`、同 `size`、同 `sha256`、未过期的会话 → 复用，返回其 `uploadId` 与当前偏移（App 重装 / 本地状态丢失后可续传）。
+6. 空间预检（7.4），不足 `507 INSUFFICIENT_STORAGE`。
+7. 会话数检查：本设备未过期会话 ≥ 4 → `429 TOO_MANY_UPLOADS`。
+8. 先写 `sync_uploads` 行（含临时文件名），再在目标目录（`root.MkdirAll` 逐级创建）下 `root.OpenFile(.lfb-upload-<随机>, O_CREATE|O_EXCL)` 建空文件。返回 `200 {"exists":false,"uploadId":"<随机 128 位 base64url>","offset":0}`。
+
+### 6.2 PUT /api/sync/upload/{id}?offset=n
+
+请求体为原始字节（`Content-Type: application/octet-stream`），必须带 `Content-Length`，长度 ≥ 1 且 `offset + 长度 ≤ size`。
+
+| 情况 | 响应 |
+| ---- | ---- |
+| `offset` 与服务端当前已收字节不等 | `409 OFFSET_MISMATCH`，`{"error":{…},"offset":<当前已收>}`，不写入 |
+| 同一会话已有进行中的 PUT | `409 OFFSET_MISMATCH`（同上，App 稍后 HEAD 后续传） |
+| 无 `Content-Length` / 长度 0 / `offset` 非法或为负 / 超出声明大小 | `400 BAD_PATH`，不写入 |
+| 空间不足（7.4） | `507 INSUFFICIENT_STORAGE` |
+| 写入中断（客户端断开、读超时） | 已写入部分保留（作为下次续传起点），不返回成功（连接仍在时为 `409 OFFSET_MISMATCH` 附当前已收字节） |
+| 成功 | `200 {"offset":<新的已收字节>}` |
+
+- 每读 1 MiB 前用 `http.ResponseController.SetReadDeadline(now+30s)` 续期（“无进展 30 秒即断”）；服务器全局 `ReadTimeout` 30 s 不变（05 §3.3、07 §3）。
+- 已收字节 = 临时文件当前实际大小（每次 PUT 结束时同步写回 `sync_uploads.received`，并刷新 `updated_at`）。断电后临时文件尾部可能是脏数据，由 commit 的全量 sha256 兜底（R2③）。
+- 单次 PUT 不限块大小，App 建议每次 8–32 MiB，便于中断后的重传量小。
+
+### 6.3 HEAD / GET /api/sync/upload/{id}
+
+查询续传位置。`GET` 返回 `200 {"offset":n,"size":…,"expiresAt":"RFC3339"}`；`HEAD` 返回 `200` 与响应头 `Upload-Offset: n`。会话不存在或已过期 → `404 NOT_FOUND`（App 重新 init）。
+
+### 6.4 POST /api/sync/upload/{id}/commit
+
+无请求体。执行 R2 的 ①–⑥（实现见 7.1）。
+
+| 情况 | 响应 | 临时文件 / 会话 |
+| ---- | ---- | ---- |
+| 成功 | `200 {"receipt":{"itemId":123,"path":"小米 14/Camera/2026/IMG_0001 (1).jpg","size":…,"sha256":"…","mtime":…},"duplicate":false}` | 删除会话 |
+| 目标处已有同名同内容文件 | `200`，`duplicate: true`，回执指向已有文件 | 删除临时文件与会话 |
+| 已收字节 < size | `409 OFFSET_MISMATCH` + `offset` | 保留，可续传 |
+| 大小或 sha256 与声明不一致 | `422 CHECKSUM_MISMATCH` | **删除临时文件与会话**，App 从头 init |
+| 空间不足 / IO 错误 / 离线 | `507` / `500 INTERNAL` / `503 SHARE_OFFLINE` | 删除临时文件与会话 |
+
+同一会话重复 commit（上次响应丢失）：会话已删除 → `404`；App 改为重新 init，会命中 6.1 第 3 步秒传得到回执。
+
+### 6.5 POST /api/sync/verify
+
+删除前确认（R3）。请求：
+
+```json
+{"share":"k3f9q2ma","items":[{"itemId":123,"size":5436242,"sha256":"…"}]}
+```
+
+- `items` 1–100 条；多条时 `size` 合计 ≤ 2 GiB（单条不限），否则 `400 BAD_PATH`（`size` 为负、`sha256` 格式不符同样）。App 按此分批。
+- 对每条：查本设备、本片库的 `sync_items`（无记录 → `unknown`）→ 请求的 `size` / `sha256` 与记录不同 → `mismatch`（不读文件）→ 经 `fsx` 三层校验打开落地文件（不受 `showHidden` 影响；不存在、链接逃逸、始终隐藏 → `missing`）→ `Stat` 大小 → **全量读取**计算 sha256 → 与记录、请求三方比较。
+- 服务端**不得**缓存 verify 结果，**不得**用 mtime/大小相同跳过读取。
+
+响应 `200`：
+
+```json
+{"items":[{"itemId":123,"status":"ok","verifiedAt":"2026-12-07T10:00:00+08:00"}]}
+```
+
+| `status` | 含义 | App 处理 |
+| ---- | ---- | ---- |
+| `ok` | 落地文件存在，大小、sha256 与记录及请求一致 | 允许进入下一步 |
+| `mismatch` | 文件存在但大小或内容不同（被修改），或请求 sha256 与记录不同 | 不删，`kept`，**触发熔断**（9.6） |
+| `missing` | 落地文件不存在（被删除 / 移走 / 改名） | 不删，`kept`，提示“电脑上的文件已被移走或删除”；**不自动重传**（否则用户在电脑上删不掉），列表中给“重新上传” |
+| `unknown` | 本设备无此记录 | 不删，`kept`，计入对账异常 |
+| `offline` | 处理中片库离线 | 不删，状态不变，稍后重试 |
+| `error` | 读取出错 | 不删，状态不变，稍后重试 |
+
+请求级错误（`404`/`403`/`503` 等）时整批不删。
+
+### 6.6 GET /api/sync/manifest
+
+参数：`share`、`src`（可选，源路径前缀，按任务过滤）、`after`（游标，上一页最后的 `itemId`，默认 0）、`limit`（默认 500，最大 1000；< 1 或非数字 `400 BAD_PATH`）。
+
+返回本设备在该片库的同步记录，按 `itemId` 升序：`{"items":[{"itemId","src","path","size","sha256","mtime","createdAt"}],"next":<itemId 或 null>}`（`createdAt` 为 RFC 3339；`src` 前缀按字节、区分大小写匹配）。不读文件内容、不检查文件是否仍在（是否仍在以 verify 为准）。用于刷新索引与对账（9.8）。
+
+### 6.7 错误码（新增，已同步到 03 §7）
+
+| code | HTTP | 场景 |
+| ---- | ---- | ---- |
+| `BAD_NAME` | 400 | 客户端路径中有 Windows 不支持或落地后不可见的文件名（5.2）；服务端不自动替换，App 把文件留在手机上不删并提示 |
+| `OFFSET_MISMATCH` | 409 | 上传偏移与服务端已收字节不一致 / 同一会话并发写 / commit 时未收全；响应附 `offset` |
+| `CHECKSUM_MISMATCH` | 422 | commit 时大小或 sha256 与声明不一致 |
+| `TOO_MANY_UPLOADS` | 429 | 本设备未过期上传会话超过上限 |
+| `INSUFFICIENT_STORAGE` | 507 | 片库所在盘剩余空间不足（含预留余量） |
+
+`message` 只供展示，不含真实路径（如“电脑硬盘空间不足”“文件校验不一致”）。
+
+## 7. 服务端实现要点
+
+### 7.1 commit 流程
+
+```mermaid
+flowchart TD
+    A[commit] --> B{已收 = size?}
+    B -- 否 --> E1[409 OFFSET_MISMATCH 保留会话]
+    B -- 是 --> C[打开临时文件 Sync 关闭]
+    C --> D[重新全量读取算 sha256, Stat 大小]
+    D -- 不一致 --> E2[删临时文件+会话, 422]
+    D -- 一致 --> F[Chtimes 设为手机 mtime]
+    F --> F2[目标路径各段不是链接/联接]
+    F2 --> G[进程内锁: 按序号选候选名]
+    G -- 同名同内容 --> H[删临时文件, 回执指向已有文件 duplicate]
+    G -- 候选名不存在 --> I[RenameNoReplace 不覆盖改名 → 落地]
+    I -- 目标已被抢先创建 --> G
+    I --> J[OpenFinal 复查落地文件在片库内]
+    J --> K[事务: 写 sync_items + 删 sync_uploads]
+    K -- 失败 --> E3[保留落地文件, 返回 500, 不给回执]
+    K -- 成功 --> R[返回回执]
+```
+
+| 要点 | 说明 |
+| ---- | ---- |
+| 哈希 | 全量 sha256（不用 06 的快速指纹）；读取用 1 MiB 块；全局串行（`hashMu`）。**未**降为 06 的后台 IO 优先级（`backgroundIO` 未导出，本期不做） |
+| 重名 | 复用整理的序号规则（` (1)`、` (2)`…，`organize.Numbered` 为 `numbered` 的导出包装，不改其行为）；选名逻辑在 `syncup.land`，同名比较用**全量 sha256**（同名同大小才读） |
+| 不覆盖（最终方案） | Go 的 `Rename`（含 `Root.Rename`，Go 1.25/1.26 源码 `internal/syscall/windows.Renameat` 用 `FILE_RENAME_REPLACE_IF_EXISTS`）在 Windows 上**目标存在时会覆盖**，不能用于落地。`Root.Link`（硬链接，目标存在即失败）在 FAT / exFAT 上不可用，也未采用。实现：`syncup.RenameNoReplace` —— 经 `os.Root` 打开目标目录句柄，`NtCreateFile` 以该句柄为 `RootDirectory` 打开临时文件（`DELETE`、`FILE_OPEN_REPARSE_POINT`），再 `NtSetInformationFile(FileRenameInformation, ReplaceIfExists = FALSE, RootDirectory = 目录句柄)`：由文件系统原子判定目标是否存在（含仅大小写不同），存在则返回 `ERROR_ALREADY_EXISTS`，绝不覆盖；不依赖硬链接，FAT / exFAT 同样适用；名称均为单段且不出目录句柄。外部程序在选名后抢先创建同名文件时，改名失败并换下一个候选名。另有进程内锁（`landMu`，同步内部全局一把，与整理不共用：整理用自己的 `copyMu`，`/api/upload` 未实现）串行选名 + 改名，避免同进程两个会话选中同名后互相改到 ` (2)` 之外的冲突。“拒绝访问”时重试约 1 秒（同 `config.Save`）。测试：`TestRenameNoReplace`、`TestCommitDoesNotOverwriteFileCreatedDuringCommit`、`TestConcurrentCommitSameName`（`internal/syncup`）、`TestSyncNameConflicts`（`internal/api`） |
+| 落地后复查 | `fsx.OpenFinal` 打开落地文件，最终路径在片库内、是普通文件且大小一致，否则视为失败（不给回执，不删除已落地文件——它已是片库里的普通文件） |
+| 记录的 mtime | 落地后实际读到的 mtime（NTFS 上等于手机 mtime；FAT 精度 2 秒），供秒传的廉价检查比较 |
+| sync_items 写失败 | 落地文件保留（不删除任何片库文件，R6），返回 `500`；App 重试 init 时命中 6.1 第 4 步，补写记录 |
+| 目录 fsync | Windows 不支持对目录 fsync；改名的持久性依赖 NTFS 日志，已知限制（第 14 节） |
+
+### 7.2 会话持久化与清理
+
+| 项 | 设计 |
+| ---- | ---- |
+| 持久化 | `sync_uploads` 记录会话（7.5），服务端重启后可续传 |
+| 先记后建 | 先写会话行再建临时文件，保证不会出现“无记录的临时文件” |
+| 过期 | 24 小时无 PUT / HEAD / GET 活动 → 删除临时文件与会话行；后台每小时检查一次，启动时检查一次 |
+| 启动清理 | 与每小时检查相同（`syncup.Service.Cleanup`）：按 `sync_uploads` 逐条检查，已过期的删临时文件与行；临时文件不存在的删行；**未过期且临时文件仍在的（可续传）一律不动**；正在 PUT / commit 的跳过。**不扫描整个片库**——同步自身先记后建、先删文件后删行，不会产生孤儿临时文件 |
+| 与 03 §4.9 的关系 | 两者共用前缀 `.lfb-upload-`。03 §4.9 已改为：普通上传的启动清理只删**不在 `sync_uploads.tmp_path` 中**的孤儿 `.lfb-upload-*`，在表中的归同步的过期清理管 |
+| 片库变化 | 片库已从配置中删除：清理时立即删行（不知道路径，不删文件）；片库离线：过期的只删行，未过期的保留；路径变更：新路径下临时文件不在 → 删行（旧路径上的临时文件不处理） |
+
+### 7.3 并发
+
+| 项 | 上限 |
+| ---- | ---- |
+| 每设备未过期会话 | 4（超出 `429 TOO_MANY_UPLOADS`） |
+| 每会话进行中的 PUT | 1 |
+| commit 与 verify 的全量读取 | 全局串行队列（1 个），与播放争抢磁盘时排在后面；verify 请求在队列中等待不算超时 |
+
+### 7.4 空间预检
+
+- 剩余空间用 `GetDiskFreeSpaceExW` 取片库所在卷（对共享根真实路径）。预留余量固定，不提供配置。
+- 需满足：`剩余 − 未完成会话的剩余字节 − 本次剩余字节 ≥ 预留余量`；预留余量 = max(2 GiB, 卷容量 × 2%)。实现保守地把**全部**未过期会话（不区分卷）的剩余字节都算进去；取不到卷容量时不拦截（随后的写入自会报错）。
+- init 与每次 PUT 开始时检查；commit 不检查（数据已写入）。
+
+### 7.5 数据（SQLite，号段 500–599）
+
+`server/internal/store/migrations_sync.go`；号段 500–599 已写入 CLAUDE.md“数据存储”与 `store/migrations.go` 注释。
+
+迁移 500 `sync_uploads`：
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `id` | 随机 128 位 base64url，主键 |
+| `device_id` / `share_id` | 所属设备 / 片库 |
+| `path` | 期望落地路径（片库内相对，含设备目录，`/` 分隔） |
+| `tmp_path` | 临时文件片库内相对路径 |
+| `src` | 手机源路径 |
+| `size` / `sha256` / `mtime` | 客户端声明 |
+| `received` | 已收字节 |
+| `created_at` / `updated_at` | Unix 毫秒；`updated_at` 用于 24 小时过期 |
+
+迁移 501 `sync_items`：
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `id` | 自增主键（即 `itemId`） |
+| `device_id` / `share_id` | 设备 / 片库 |
+| `src` | 手机源路径（首次上传者） |
+| `path` / `path_key` | 落地相对路径 / Go 侧 `strings.ToLower`（同 03 `path_key`） |
+| `size` / `sha256` / `mtime` | 落地文件的大小、sha256、落地后读到的 mtime（7.1） |
+| `created_at` | Unix 毫秒 |
+
+索引：`(device_id, share_id, sha256)`（秒传）、`(device_id, share_id, id)`（manifest 分页）。记录不随落地文件被删而清理（同 06“不重复整理”的做法）；落地文件是否还在以 verify 为准。设备被吊销后记录保留，无害。
+
+迁移 502 `sync_dirs`（设备目录，5.2）：
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `device_id` / `share_id` | 主键；每设备每片库一个设备目录 |
+| `dir` / `dir_key` | 设备目录名 / `strings.ToLower`；`UNIQUE(share_id, dir_key)` 保证同一片库内不同设备不重名 |
+| `created_at` | Unix 毫秒 |
+
+### 7.6 日志
+
+- 记录设备、shareId、uploadId / itemId、状态码、字节数；可记录片库内相对路径（同 03 §4.10），不记录真实绝对路径到 `message`。
+- 加密片库不会出现在同步中（5.1），无需额外规则。
+
+## 8. 与现有接口的关系
+
+| 现有 | 关系 |
+| ---- | ---- |
+| `/api/upload`（03 §4.9，未实现） | 同步不复用它（不支持续传与哈希）；两者共用临时文件前缀 `.lfb-upload-` 与重名规则，`/api/upload` 实现时落地也须用 `syncup.RenameNoReplace`（不能用 `root.Rename`） |
+| `/api/delete` | 落地文件可被手机（有 `modify` 权限时）或管理页删除，照常进回收站（R12）；删除后对应记录 verify 返回 `missing` |
+| `/api/list`、`/api/file` | 落地文件就是片库内普通文件，照常浏览播放；临时文件始终隐藏（03 §2.4 已含 `.lfb-upload-*`） |
+| 自动整理（06） | 同步目标片库若同时是整理库的**源**，文件会被整理移走 → verify `missing` → 手机不删。管理页对这种配置给出提示 |
+
+## 9. App 端
+
+### 9.1 权限与入口
+
+| 项 | 设计 |
+| ---- | ---- |
+| 入口 | 设置 → “同步到电脑”：任务列表、新建任务、每个任务的状态与计数（待传 / 已传 / 等待删除 / 已删除 / 保留 / 失败） |
+| 全部文件访问 | Android 11+：`Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` 跳转系统设置手动开启，回到 App 用 `Environment.isExternalStorageManager()` 判定；Android 10 及以下：`READ/WRITE_EXTERNAL_STORAGE`（`requestLegacyExternalStorage`）。未授予时功能不可用，显示说明与“去开启”按钮 |
+| 可选文件夹 | `/storage/emulated/0` 下及 SD 卡（`/storage/XXXX-XXXX`）；`Android/data`、`Android/obb` 即使有全部文件访问也不可读，不可选 |
+| 通知 | Android 13+ 申请 `POST_NOTIFICATIONS`；拒绝时同步照常，但前台服务通知与熔断通知不可见，任务页顶部提示 |
+| 新建任务 | 选电脑（已保存的电脑）→ 选片库（5.1）→ 选手机文件夹 → `<文件夹名>`（可改；设备目录由电脑决定，5.2）→ 处理方式（保留 / 确认后删除 + 宽限天数）→ 网络（仅 Wi-Fi，默认开）。选“确认后删除”时二次确认文案：“确认电脑上已完整保存后，过 N 天删除手机上的文件。电脑上的文件被移走或改动时不会删除。” |
+
+### 9.2 扫描与入队
+
+| 项 | 设计 |
+| ---- | ---- |
+| 遍历 | 递归遍历任务文件夹，只取 `size`、`mtime`（`File.lastModified()`）；不跟随符号链接 |
+| 跳过：隐藏 | 任一路径段以 `.` 开头（含 Android 的 `.pending-*`、`.trashed-*`、`.thumbnails`、`.nomedia`）；文件夹内有 `.nomedia` **不**影响同步 |
+| 跳过：临时 | 扩展名 `.tmp .part .crdownload .download .downloading .partial .!qB .td .aria2`（大小写不敏感）；存在同名 `<文件名>.aria2` 的文件 |
+| 跳过：其他 | 空目录（只同步文件）；无读权限的文件 |
+| 稳定性（R5） | `now − mtime ≥ 60 s`，且本次与上次扫描（间隔 ≥ 60 s）的 size、mtime 都相同；观察值存 `sync_files.seen_size / seen_mtime / seen_at` |
+| 增量哈希 | 已有记录且 size、mtime 都未变 → 不重算 sha256；任一变化 → 重新观察、稳定后重算（`package:crypto` 流式计算，或原生侧计算，待选型） |
+| 文件变化 | 已上传的文件 size/mtime 变化 → 视为新内容，回到 `pending` 重新上传（服务端会落地为 ` (1)` 新文件，旧文件不动）；正处于删除流程的，按 R4 退回 |
+| 上传顺序 | 按 `(mtime 升序, 路径)` 取下一个 `pending`：**最旧的先传**；新出现 / 新修改的文件 mtime 最大，自然排在末尾。正在上传的文件不被打断。顺序只影响上传先后，**不影响任何删除判定** |
+| 并发 | 每任务同时 1 个文件上传；全部任务合计最多 2 个 |
+
+### 9.3 本地数据（SQLite，`sqflite`）
+
+`sync_tasks`：
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `id` | 自增 |
+| `server_id` | 电脑的 serverId（01 §6）；连接到的电脑 id 不符时任务暂停 |
+| `share_id` / `share_name` | 目标片库 / 显示名缓存 |
+| `folder` | 手机文件夹绝对路径 |
+| `folder_name` | `<文件夹名>`（5.2），上传时作为客户端路径第一段；设备目录不在手机端保存（回执 `path` 已含） |
+| `mode` / `grace_days` | `keep` / `delete`；宽限天数（默认 7） |
+| `wifi_only` | 默认 1 |
+| `paused` / `pause_reason` | 用户暂停或 5.1 的暂停原因 |
+| `breaker` / `breaker_reason` / `breaker_at` | 熔断状态（9.6）；熔断只停删除不停上传 |
+| `last_scan_at` / `last_sync_at` | 时间 |
+
+`sync_files`：
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `task_id` / `rel` | 所属任务 / 相对任务文件夹的路径，唯一键 `(task_id, rel)` |
+| `size` / `mtime` / `sha256` | 计算哈希时的值（R4 复核依据） |
+| `seen_size` / `seen_mtime` / `seen_at` | 稳定性观察（R5） |
+| `state` | 见 9.4 |
+| `upload_id` / `offset` | 进行中的会话 |
+| `item_id` / `remote_path` / `remote_sha256` | 回执 |
+| `verified_at` / `delete_after` | 首次 verify `ok` 时间 / 宽限到期时间 |
+| `errors` / `last_error` / `next_retry_at` | 错误次数、原因、退避重试时间 |
+| `reason` | 进入 `kept` 的原因（可读文字） |
+
+`delete_log`：`id`、`task_id`、`src`（原绝对路径）、`share_id`、`server_id`、`remote_path`、`size`、`sha256`、`deleted_at`、`result`（`ok` / `failed`）。只增不改，不自动清理。
+
+### 9.4 状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: 稳定 + 已算 sha256
+    pending --> uploading: 轮到该文件, init
+    uploading --> uploaded: commit 回执 / init 秒传
+    uploading --> pending: 网络错误、409、404 会话过期(退避后重试)
+    uploading --> kept: 400 BAD_NAME(电脑不支持的文件名)
+    uploading --> error: 422 / 400 BAD_PATH / 连续失败 ≥ 5 次
+    error --> pending: 退避到期或用户“重试”
+    uploaded --> kept: 保留模式(终态)
+    uploaded --> verified: 删除模式, verify ok
+    uploaded --> kept: verify 非 ok
+    verified --> waiting_delete: 记 delete_after = verified_at + 宽限
+    waiting_delete --> deleted: 到期, 未熔断, R4 + R3 当场通过, 写日志, File.delete 成功
+    waiting_delete --> kept: verify 非 ok / delete() 失败 / 模式改为保留
+    waiting_delete --> pending: R4 本地文件已变化
+    waiting_delete --> waiting_delete: 网络不通 / offline / error / 熔断中(不删, 等待)
+    kept --> pending: 本地文件变化 / 用户“重新上传”
+```
+
+| 转换 | 条件 |
+| ---- | ---- |
+| → `pending` | 文件通过跳过规则与稳定性门槛，sha256 已算 |
+| `pending → uploading` | 任务未暂停、网络条件满足、电脑可达且 serverId 一致 |
+| `uploading → uploaded` | 收到 commit 回执或 init `exists`，回执 `size`、`sha256` 与本地记录一致（不一致 → `error` 并熔断） |
+| `uploaded → kept` | 保留模式：直接终态；删除模式：verify 非 `ok` |
+| `uploaded → verified` | 删除模式且 verify `ok` |
+| `verified → waiting_delete` | 立即；`delete_after = verified_at + grace_days`（宽限 0 天则立即到期） |
+| `waiting_delete → deleted` | 唯一的删除边：到期 ∧ 任务与全局均未熔断 ∧ R4 通过 ∧ 本次 verify `ok` ∧ 删除日志写入成功 ∧ `File.delete()` 返回 true（之后 `MediaScannerConnection.scanFile` 通知相册） |
+| → `kept` | 任何不确定或异常；`kept` 永不自动进入删除流程 |
+| `kept → pending` | 本地文件 size/mtime 变化，或用户在列表中“重新上传”（不会自动重回删除） |
+
+- 原则（R8）：除 `waiting_delete → deleted` 外，所有边都不删除文件；异常只能把文件推向 `kept` / `pending` / 原地等待。
+- App 被杀、重启：`uploading` 先 `GET /api/sync/upload/{id}` 续传；查询失败回到 `pending`（重新 init，有秒传与会话复用兜底）。
+- 模式切换：删除 → 保留：所有 `verified` / `waiting_delete` 立即改 `kept`。保留 → 删除：只对此后上传的文件生效，之前已是 `kept` 的文件不纳入删除（已定）。
+- `deleted` 的文件若之后在原路径又出现同名文件 → 按新文件处理。
+
+### 9.5 删除流程（每个文件）
+
+1. 检查：任务模式为 `delete`、任务与全局未熔断、`now ≥ delete_after`。
+2. 本地复核（R4）：`File.length()`、`lastModified()` 与 `sync_files.size/mtime` 一致；否则 → `pending`。
+3. 调 `/api/sync/verify`（R3），本文件结果 `ok`；否则按 6.5 表处理。
+4. 再次本地复核（缩短 verify 期间被修改的窗口）。
+5. 写 `delete_log`（`result` 暂记 `ok` 前先插入，失败则不删，R11）。
+6. `java.io.File(src).delete()`：true → `deleted`；false → `kept`（原因“删除失败”），日志 `result = failed`，不做任何其他操作（R13）。
+
+### 9.6 熔断
+
+| 触发 | 范围 |
+| ---- | ---- |
+| verify 返回 `mismatch`；回执 sha256 与本地不一致；`422 CHECKSUM_MISMATCH` 连续 2 次 | 该任务 |
+| 最近 50 次 verify 中非 `ok`（`offline`、`error` 除外）超过 5 次 | 该任务 |
+| `507 INSUFFICIENT_STORAGE` | 该任务（上传也暂停，空间恢复后上传自动继续，删除仍需手动恢复） |
+| 对账（9.8）：本地 `uploaded/verified/waiting_delete` 的文件在 manifest 中找不到，或 manifest 中 sha256 不同 | 该任务 |
+| 连接的电脑 serverId 与任务不符；token 被吊销（401） | 全局 |
+| 手机时间相比上次运行倒退超过 1 小时（宽限期计时不可信） | 全局 |
+
+熔断后：停止删除（`waiting_delete` 原地等待），上传照常；发通知“已暂停删除手机文件：<原因>”；任务页显示原因与“恢复删除”按钮（恢复前展示受影响文件列表）。熔断不会自动解除。
+
+### 9.7 调度
+
+| 场景 | 设计 |
+| ---- | ---- |
+| 前台 | App 在前台时：每个任务文件夹用 `FileObserver`（按目录注册，子目录逐个注册；目录过多时只注册前 1000 个，其余靠轮询）监听，变化去抖后扫描；另每 60 秒轮询一次（满足稳定性门槛也需要再扫） |
+| 后台 | WorkManager 周期任务（最小 15 分钟），约束 `NetworkType.UNMETERED`（`wifi_only` 时）；执行时先按 01 §6 的方式找电脑（已知地址 + UDP 发现），不可达直接结束 |
+| 长时间上传 | 有待传文件时尝试 `setForeground` 升级为前台服务（`foregroundServiceType="dataSync"`，常驻通知显示进度与“暂停”）传完后结束；被系统拒绝（Android 12+ 后台启动前台服务限制，抛 `ForegroundServiceStartNotAllowedException`）时，在普通 Worker 的执行时限（约 10 分钟）内能传多少传多少，下次周期继续（实现时核实 WorkManager 当前文档） |
+| Android 14 | 前台服务必须在 Manifest 声明 `foregroundServiceType="dataSync"` 并申请 `FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC` |
+| Android 15 | `dataSync` 前台服务每 24 小时累计约 6 小时上限，超时系统回调 `Service.onTimeout`，须在几秒内 `stopSelf`（否则崩溃）；`BOOT_COMPLETED` 广播中不允许启动 `dataSync` 前台服务——开机后只排 WorkManager 任务 |
+| 开机 | WorkManager 自身会在重启后恢复周期任务（需 `RECEIVE_BOOT_COMPLETED`，WorkManager 自带声明） |
+| 国产 ROM | 电池优化 / 自启动 / 后台运行限制会使 WorkManager 长时间不执行：任务页提供“后台同步设置”引导（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 需 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`；小米 / 华为 / OPPO / vivo 的自启动页只能给文字说明与尝试跳转），并显示“上次后台同步：x 小时前” |
+| VPN 绕过 | 现有 `bindProcessToWifi`（01 §7.1）在 `MainActivity` 中注册，后台无 Activity 时不生效。需移到 `Application.onCreate`（进程级，Activity 与后台 Worker / 前台服务都能用），或在 Worker / 服务启动时单独绑定、结束时视 Activity 是否存在决定是否解绑 |
+| 单实例 | 前台、Worker、前台服务可能同时被拉起：同一时刻只允许一个同步引擎运行（本地库中的租约行 + 心跳，超时 2 分钟可接管） |
+| 播放 | 本 App 正在播放视频时暂停上传（避免抢带宽造成卡顿），播放结束后继续；电视等其他设备播放时不暂停，服务端侧暂停（类似 06 `pauseOnPlay`）留待实测卡顿后再定 |
+
+### 9.8 刷新索引与对账
+
+“刷新索引”（任务菜单）：
+
+1. 全量扫描任务文件夹，size/mtime 变化的重新观察、重算哈希；本地已不存在的文件记录：`deleted` 保留，其他状态删除记录（手机文件已不在，无可删）。
+2. 分页拉取 `/api/sync/manifest?share=&src=<任务文件夹>`。
+3. 对账：
+   - 本地 `pending` / `error`，manifest 中有同 sha256 记录 → 直接 `uploaded`（等同秒传，删除仍需 verify）。
+   - 本地 `uploaded` / `verified` / `waiting_delete`，manifest 中无对应 `itemId` 或 sha256 不同 → 熔断（9.6），这些文件改 `kept`。
+   - 本地记录丢失（重装 App）：按 manifest 恢复为 `uploaded`；删除模式下重新走 verify 与宽限期（`delete_after` 从此刻重新计算）。
+4. 对账结果显示：一致 x 个、新发现 y 个、异常 z 个（可展开）。
+
+### 9.9 删除日志与取回
+
+- 任务页“删除记录”：按时间列出 `delete_log`（原路径、落地路径、大小、时间），可导出为 CSV 到手机 `Download/`。
+- 单条“从电脑取回”：用 `/api/download?share=&path=<remote_path>` 下载回原路径（原路径已有文件时加 ` (1)`），需片库 `download` 权限，否则只显示“文件在电脑的 <片库>/<落地路径>”。落地文件已不在时提示“电脑上已没有这个文件”（可能已被移入回收站）。
+
+### 9.10 依赖与权限
+
+| 项 | 用途 | 备注 |
+| ---- | ---- | ---- |
+| `workmanager`（Flutter 插件） | 周期后台任务 | 待选型；或原生 Kotlin WorkManager + MethodChannel |
+| 前台服务插件 | `dataSync` 前台服务与进度通知 | 待选型（如 `flutter_foreground_task`），需支持 Android 14 服务类型与 15 的 `onTimeout` |
+| `sqflite` | 本地 `sync_tasks` / `sync_files` / `delete_log` | 前台与后台 isolate 共用同一库文件，靠 9.7 单实例保证一个写入者 |
+| 通知 | 熔断通知、进度通知 | 待选型（如 `flutter_local_notifications`） |
+| `MANAGE_EXTERNAL_STORAGE` | 全部文件访问 | 自装 APK，不受商店政策约束 |
+| `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="29"`） | Android 10 及以下 | |
+| `POST_NOTIFICATIONS` | Android 13+ 通知 | 运行时申请 |
+| `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC` | 前台服务 | Android 14+ 必需后者 |
+| `RECEIVE_BOOT_COMPLETED` | 重启后恢复 WorkManager | WorkManager 自带 |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 电池优化引导 | 可选 |
+| `WAKE_LOCK` | 前台服务上传期间保持 CPU | WorkManager 自带；WifiLock 见 05 §2.4 |
+
+## 10. 管理页改动
+
+| 位置 | 内容 |
+| ---- | ---- |
+| 片库设置 → 权限 | “从手机上传”开关说明补充：“开启后手机可把文件夹同步到此片库”；开关关闭时提示“已有的手机同步会暂停” |
+| 片库设置 → 同步来源（新区块，仅 `perms.upload` 开启时显示） | 列表：设备目录（`sync_dirs.dir`）与当前设备名、手机文件夹（`path` 第二段）、文件数、总大小、最近同步时间；数据来自 `sync_items` 按设备与 `path` 首两段聚合 |
+| 空间 | 片库所在盘剩余空间与预留余量；低于预留余量 + 10 GiB 时黄色提示“空间不多，手机同步可能暂停” |
+| 冲突提示 | 该片库同时是加密片库（不能作为目标，手机端已暂停）或某整理库的源（同步文件会被整理移走，手机不会删除）时显示说明 |
+| 接口 | `GET /api/admin/shares/{id}/sync`（`localOnly`），只读；本期不提供管理页删除同步记录 |
+
+## 11. 测试清单
+
+### 11.1 服务端（TDD，先写失败测试）
+
+测试：`server/internal/syncup/syncup_test.go`（服务层）与 `server/internal/api/sync_handlers_test.go`（HTTP 层）。
+
+| # | 用例 | 对应 | 测试 |
+| ---- | ---- | ---- | ---- |
+| S1 | 客户端路径 `../x`、`a/../../b`、`/abs`、`\\?\C:\`、`..\..\x`、单段 → `400 BAD_PATH`；`C:x`、`CON.jpg`、尾点、尾空格、控制字符、`?`、含 `\` 的段、段以 `.` 开头、`.lfb-upload-x`、`desktop.ini` → `400 BAD_NAME`；均无文件创建 | 5.2 | `TestCheckClientPath`、`TestSyncInitBadPaths` |
+| S2 | 设备目录或其下文件夹是指向片库外的目录联接 → `404`，外部目录无文件 | 5.2、03 §2.3 | `TestSyncJunctionEscape` |
+| S3 | 无 `upload` 权限 → 所有同步接口 `403`（含会话建立后关闭权限） | 5.1 | `TestSyncNoUploadPerm` |
+| S4 | 片库不存在 / 对本设备不可见 / 是加密片库（带与不带 `X-Vault`）→ `404`，响应与不存在完全相同；不可见先于路径校验；离线 `503` | 5.1 | `TestSyncShareHidden` |
+| S5 | `?t=` 访问任一同步接口 → `401` | 6 | `TestSyncRejectsQueryToken` |
+| S6 | 他设备的 `uploadId` → `404`；他设备的 `itemId` → verify `unknown` | 6 | `TestSyncOtherDevice` |
+| S7 | PUT `offset` 错位 → `409 OFFSET_MISMATCH` 且附正确 `offset`，文件字节不变；未收全 commit → `409`；续传后 commit 成功；重复 commit `404`、重新 init 秒传 | 6.2、6.4 | `TestSyncOffsets` |
+| S8 | PUT 超出声明大小 / 空块 / 负偏移 → `400`，不写入 | 6.2 | `TestSyncOffsets` |
+| S9 | 声明 sha256 与内容不符 → `422`，无落地文件、无临时文件、无记录、会话删除 | R2 | `TestSyncChecksumMismatch` |
+| S10 | commit 各步注入失败（Sync、读取、改名、写记录）→ 无回执、无临时文件、无记录；写记录失败时落地文件保留且再 init 能补记录 | R2、7.1 | `TestCommitFaults` |
+| S11 | 目标已有同名不同内容文件 → 落地为 ` (1)`，原文件字节与 mtime 不变；同名同内容 → `duplicate`，不产生第二份；init 时已有同名同内容 → `exists` 并补记录 | R6 | `TestSyncNameConflicts` |
+| S12 | 多个会话并发 commit 同名 → 各自得到不同名字，无覆盖；选名后外部程序抢先写入同名文件 → 不覆盖，落地为下一个序号；`RenameNoReplace` 目标已存在（含仅大小写不同）→ `ErrExist`，目标与临时文件都不变 | 7.1 | `TestConcurrentCommitSameName`、`TestCommitDoesNotOverwriteFileCreatedDuringCommit`、`TestRenameNoReplace` |
+| S13 | 秒传：同设备同片库同 sha256（路径不同也复用）→ `exists`；他设备不复用；落地文件被删后不再秒传 | 6.1 | `TestSyncInstant` |
+| S14 | 剩余空间不足（注入）→ init / PUT `507`，init 不建临时文件 | R10 | `TestSyncInsufficientStorage` |
+| S15 | verify：正常 `ok`；落地文件被改一个字节（大小与 mtime 都还原）→ `mismatch`；被删 / 改名 / 移走 → `missing`；无记录 → `unknown`；请求 sha256 与记录不同 → `mismatch` | R3 | `TestSyncVerify` |
+| S16 | verify 不使用缓存：同一文件连续两次 verify，中间修改内容 → 第二次 `mismatch` | R3 | `TestSyncVerify` |
+| S17 | verify 批量 0 条 / 超过 100 条 / 多条合计超 2 GiB → `400`；单条不限大小 | 6.5 | `TestSyncVerifyLimits` |
+| S18 | 会话 24 小时无活动 → 视为不存在并清理临时文件与会话；未过期会话在服务端重启后可续传 | 7.2 | `TestCleanupAndResumeAfterRestart` |
+| S19 | 启动清理只删已过期会话的临时文件，不删可续传的；片库已移除只删行 | 7.2 | `TestCleanupAndResumeAfterRestart` |
+| S20 | 每设备会话上限 → `429`，他设备不受影响 | 7.3 | `TestSyncTooManyUploads` |
+| S21 | manifest 只含本设备、分页正确、`src` 前缀过滤 | 6.6 | `TestSyncManifest` |
+| S22 | 错误 `message` 不含真实路径；日志无 token | 7.6 | `TestSyncNoLeaks` |
+| S23 | 落地文件 mtime 等于手机 mtime | 7.1 | `TestSyncUploadFlow` |
+| S24 | 强制前缀：落地路径 = 设备目录 + 客户端路径；客户端路径含 `..`、绝对路径、试图逃出前缀 → `400`；设备目录首次生成后固定（设备改名不影响），同片库内他设备同名加 ` (1)` | 5.2 | `TestSyncInitBadPaths`、`TestSyncOtherDevice`、`TestDeviceDirFixedAndUnique`、`TestDirName` |
+
+### 11.2 App（单元 / widget）
+
+| # | 用例 |
+| ---- | ---- |
+| A1 | 状态机属性测试：随机注入网络错误、超时、5xx、409、404、App 重启，`File.delete` 只在 `waiting_delete` 且 R3+R4 当场通过时被调用 |
+| A2 | 保留模式永不调用删除 |
+| A3 | 宽限期：未到期不删；到期时 verify `missing` / `mismatch` → 不删、`kept` |
+| A4 | 本地文件在 verify 前 / 后被修改（size 或 mtime 变）→ 不删、回到 `pending` |
+| A5 | 熔断各触发条件 → 之后无删除调用；手动恢复后才继续 |
+| A6 | 删除日志写入失败 → 不删 |
+| A7 | `File.delete()` 返回 false → `kept`，无其他文件操作 |
+| A8 | 跳过规则：`.pending-*`、`.trashed-*`、隐藏目录、临时扩展名、`.aria2` 伴随文件 |
+| A9 | 稳定性门槛：大小持续变化的文件不入队 |
+| A10 | 增量哈希：size+mtime 不变不重算 |
+| A11 | 上传顺序为 (mtime 升序, 路径)；正在上传的文件不被新文件打断 |
+| A12 | 对账：manifest 缺记录 → 熔断；本地丢失记录 → 恢复为 `uploaded` 且重新计宽限期 |
+| A13 | 模式由删除改为保留 → `waiting_delete` 全部 `kept` |
+| A14 | serverId 不符 / 401 → 全局熔断 |
+
+### 11.3 手工验证（真机 + 真电脑）
+
+- 上传中断网、关 Wi-Fi、切换 Wi-Fi、杀 App 进程、重启手机、重启电脑 / 服务端 → 续传成功，无重复落地，无残留临时文件（24 小时后）。
+- 上传中拔掉片库所在移动硬盘 → `503`，任务暂停；插回后继续；删除模式下期间无删除。
+- 删除模式全流程：宽限期 0 天与 1 天；宽限期内在电脑上把文件移走 / 修改 / 删除 → 手机不删并提示。
+- 电脑盘接近满 → `507`、熔断通知、管理页空间提示。
+- 后台：锁屏放置数小时后是否按周期同步；国产 ROM（小米 / 华为 / OPPO / vivo）各一台的电池优化与自启动表现；Android 14 / 15 前台服务通知与 6 小时上限。
+- 开着 VPN 时后台同步能否绕过（9.7 绑定位置调整后）。
+- 大文件（> 4 GB 视频）、大量小文件（> 10000 张照片）首次同步耗时、耗电与发热；同步期间电视播放是否卡顿。
+- 相册在手机文件删除后是否刷新；“从电脑取回”后相册能看到。
+
+## 12. 分期
+
+| 阶段 | 内容 | 验收 |
+| ---- | ---- | ---- |
+| P1 | 服务端：迁移 500–502、6.1–6.6 接口、7.1–7.6、新错误码、管理页同步来源与空间（第 10 节） | 11.1 全部通过。**进度**：接口、迁移、错误码、清理与 11.1 测试已完成（`internal/syncup`、`internal/api/sync_handlers.go`）；第 10 节管理页（`GET /api/admin/shares/{id}/sync` 与页面区块）未做 |
+| P2 | App 前台手动同步，**仅保留模式**：权限引导、任务管理、扫描与跳过规则、哈希、上传与续传、状态机（无删除边）、刷新索引 | 11.2 中 A2、A8–A12 |
+| P3 | 后台调度：WorkManager、前台服务、`bindProcessToWifi` 迁移、单实例、电池优化引导、FileObserver | 11.3 后台各项 |
+| P4 | 删除模式（**最后上线**）：verify、宽限期、熔断、删除日志与取回 | 11.2 全部；11.3 删除各项；先在开发者自己的手机上用宽限期 7 天跑满两周 |
+
+## 13. 需同步更新
+
+| 文档 / 代码 | 内容 |
+| ---- | ---- |
+| CLAUDE.md | ~~数据存储号段增加“500–599 同步”~~（已改）；文档索引已加 08 |
+| `server/internal/store/migrations.go` 注释 | ~~号段表增加 500–599~~（已改） |
+| 03-file-api.md | ~~§3 权限表 `upload` 行补“`/api/sync/*`”；§4.9 启动清理改为“只清理不在 `sync_uploads` 中的 `.lfb-upload-*`”并改用不覆盖改名；§7 错误码表加 6.7 的五个~~（已改） |
+| 04-vault.md | §7 隐藏范围补一行：同步接口对加密片库一律 `404` |
+| 01-connection.md | §7.1 绑定 Wi-Fi 的位置改到 Application（9.7） |
+| 管理页设计 v5 | 片库设置“同步来源”区块与空间提示 |
+| 07-notes.md | “后续实现须知”中的条目已更新为服务端 P1 进度；不覆盖改名在 FAT / exFAT、网络盘上的实测已补进 §1 |
+
+## 14. 已知限制与风险
+
+| 风险 | 说明 / 缓解 |
+| ---- | ---- |
+| 局域网明文 HTTP | 同网段可抓包看到上传的文件内容（01 §4）；删除依据是服务端磁盘上的 sha256，抓包者无法伪造 `ok` 除非能冒充服务端（同网段 ARP 欺骗 + 已知 token）——已接受，见 07 §2 |
+| 服务端被冒充 | 有人冒充电脑回复 verify `ok` 会导致误删；缓解：serverId 校验、熔断（回执与 verify 的一致性），根本解决需 01 §4 的证书固定 |
+| 断电与改名持久性 | Windows 不能 fsync 目录；commit 返回后立刻断电，极端情况下落地文件可能丢失。缓解：删除前的 verify 在至少宽限期后进行，会发现文件不在 |
+| verify 的磁盘开销 | 删除模式下每个文件至少读两遍（commit、verify ×2）；大视频库在移动硬盘上较慢，全局串行队列避免抢盘 |
+| 后台不可靠 | 国产 ROM 可能长期不执行后台任务；Android 15 的 6 小时上限会使首次大批量同步分多天完成。缓解：前台“立即同步”，任务页显示上次后台同步时间 |
+| 文件名不兼容 | Android 允许 `:`、`?` 等 Windows 不允许的字符，服务端返回 `BAD_NAME`、不自动替换；这些文件不上传、不删除（`kept`），需用户手动改名 |
+| 大小写 | Windows 片库大小写不敏感：手机上仅大小写不同的两个文件，第二个落地为 ` (1)` |
+| 手机时间不准 | 宽限期按手机时间计；时间倒退触发熔断，时间前跳会提前删除（但仍有 R3 保底） |
+| 落地后被整理移走 | 同步目标也是整理源时文件会被移走，手机永远不会删除（安全方向） |
+| 电池与发热 | 首次同步需计算大量 sha256；只在充电时做首次全量的选项可后续加 |
+
+## 15. 已定事项
+
+原“待确认问题”已全部确定，结论已写回正文：
+
+| # | 事项 | 结论 | 见 |
+| ---- | ---- | ---- | ---- |
+| 1 | 落地路径前缀 | **服务端强制**设备目录前缀；客户端只传 `<手机文件夹名>/<相对路径>`；设备目录首次同步时由设备名生成并记入 `sync_dirs`，之后改名不影响 | 5.2、6.1、7.5 |
+| 2 | Windows 不支持的文件名 | 不自动替换；服务端 `400 BAD_NAME`，App 留在手机上不删并提示 | 5.2、6.7、9.4 |
+| 3 | 电脑上落地文件被删 / 移走 | 不自动重传；App 列表给“重新上传” | 6.5、9.4 |
+| 4 | 任务从“保留”改为“确认后删除” | 只对之后上传的文件生效 | 1、9.4 |
+| 5 | 秒传复用范围 | 按“同设备 + 同片库 + 同 sha256”复用，可接受（手机上改名 / 移动后回执指向旧落地路径） | 6.1 |
+| 6 | 服务端预留空间 | max(2 GiB, 卷容量 2%)，固定不可配 | 7.4 |
+| 7 | 移动数据 | 默认仅 Wi-Fi，任务内可关闭 | 1、9.1 |
+| 8 | 与播放争抢 | 本期只在本 App 自己播放时暂停上传；服务端侧不暂停 | 9.7 |

@@ -70,7 +70,7 @@ flutter build apk --release --split-per-abi
 
 ### 数据存储
 
-- SQLite：`internal/store`（`modernc.org/sqlite` v1.55.0，`<数据目录>\data.db`，WAL）。每个功能新建自己的 `internal/store/migrations_<功能>.go`，在 `init()` 中 `store.Register(store.Migration{Version, Name, Up})`；版本号段：1 初始、100–199 进度、200–299 整理、300–399 缩略图、400–499 设备迁入；不改已发布的迁移。设备目前仍存 `devices.json`。
+- SQLite：`internal/store`（`modernc.org/sqlite` v1.55.0，`<数据目录>\data.db`，WAL）。每个功能新建自己的 `internal/store/migrations_<功能>.go`，在 `init()` 中 `store.Register(store.Migration{Version, Name, Up})`；版本号段：1 初始、100–199 进度、200–299 整理、300–399 缩略图、400–499 设备迁入、500–599 同步；不改已发布的迁移。设备目前仍存 `devices.json`。
 - modernc.org/sqlite 不要升到 v1.56+（要求 x/sys v0.47 / Go 1.26）。
 
 ### 构建环境
@@ -104,4 +104,5 @@ flutter build apk --release --split-per-abi
 | `docs/05-playback.md` | 播放稳定性、不压缩、超时 |
 | `docs/06-organizer.md` | 整理库 |
 | `docs/07-notes.md` | 待验证测试、已接受风险、后续实现须知、构建环境 |
+| `docs/08-sync.md` | 手机文件夹单向后台同步到电脑（设计，未实现） |
 | `docs/desgin/DECISIONS.md` | 已选定的设计稿与图标 |

@@ -92,7 +92,7 @@ flowchart LR
 | ---- | ---- | ---- |
 | 浏览与播放（始终开） | — | shares / list / file / thumb / next / subtitles / progress / continue（含 `DELETE`） |
 | 下载到手机 | `download` | `/api/download`（及 App 的下载按钮） |
-| 从手机上传 | `upload` | `/api/upload` |
+| 从手机上传 | `upload` | `/api/upload`、`/api/sync/*`（手机文件夹同步，08） |
 | 删除与重命名 | `modify`（`config.json` 与管理页接口中为 `perms.delete`，管理页开关“允许手机删除（移入回收站）”，默认关） | `/api/rename`（未实现）、`/api/delete` |
 | 显示隐藏文件 | `showHidden` | 影响 2.4 过滤（无权时隐藏项按 404 处理，不是 403） |
 
@@ -227,7 +227,8 @@ flowchart LR
 
 1. 流式写入目标目录下临时文件 `.lfb-upload-<随机>`（`root.OpenFile` + `O_CREATE|O_EXCL`），超出单文件上限（配置 `maxUploadMB`）立即中止并删除临时文件 → `413 TOO_LARGE`。
 2. 完成后选定最终名：重名时自动加 ` (1)`、` (2)`…（`电影.mp4` → `电影 (1).mp4`）；进程内按目录加锁，防止并发上传选中同名。
-3. `root.Rename` 原子重命名（Go 1.25+）。中断/失败删除临时文件；服务启动时清理残留 `.lfb-upload-*`。
+3. 不覆盖地原子改名到最终名（**不能用 `root.Rename`**：Windows 上它在目标已存在时会覆盖；用 08 §7.1 的不覆盖改名 `syncup.RenameNoReplace`，目标已存在则换下一个候选名）。中断/失败删除临时文件。
+4. 服务启动时清理残留临时文件：本接口与手机文件夹同步（08）**共用前缀 `.lfb-upload-`**，而同步会话的临时文件需跨重启续传，因此只能删除**不在 `sync_uploads.tmp_path` 中**的 `.lfb-upload-*`（孤儿）；在 `sync_uploads` 中的由同步自己的过期清理负责（08 §7.2，24 小时无活动才删）。
 
 返回 `items[]`（最终条目）。文件名按 2.2 规则校验，非法 → `BAD_PATH`。
 
@@ -302,6 +303,11 @@ delete 的请求级错误用第 7 节统一格式，此时**不删除任何文�
 | `IN_USE` | 409 | 删除：文件正在播放或被其他程序占用（仅出现在 4.10 的 `failed` 中） |
 | `NO_RECYCLE_BIN` | 409 | 删除：所在盘没有回收站或放不下（仅出现在 4.10 的 `failed` 中） |
 | `TOO_LARGE` | 413 | 上传超过单文件上限 |
+| `BAD_NAME` | 400 | 同步：文件名 Windows 不支持或落地后不可见（08 §5.2） |
+| `OFFSET_MISMATCH` | 409 | 同步：上传偏移与服务端已收字节不一致 / 同一会话并发写 / commit 时未收全；响应附 `offset`（08 §6.2） |
+| `CHECKSUM_MISMATCH` | 422 | 同步：commit 时大小或 sha256 与声明不一致（08 §6.4） |
+| `TOO_MANY_UPLOADS` | 429 | 同步：本设备未过期上传会话超过上限（08 §7.3） |
+| `INSUFFICIENT_STORAGE` | 507 | 同步：片库所在盘剩余空间不足（含预留余量，08 §7.4） |
 | `SHARE_OFFLINE` | 503 | 共享路径不存在（如硬盘未连接） |
 
 `message` 仅供展示，不含真实路径；服务端日志记录真实路径但对 `?t=` 脱敏。
