@@ -266,7 +266,9 @@ class _SyncPageState extends State<SyncPage> {
                     alert: true,
                     onTap: () async {
                       if (!await confirmResume(context, const [])) return;
-                      await _db!.resumeGlobalBreaker();
+                      await _db!.resumeGlobalBreaker(
+                        DateTime.now().millisecondsSinceEpoch,
+                      );
                       await _reload();
                     },
                   ),
@@ -281,6 +283,26 @@ class _SyncPageState extends State<SyncPage> {
                   onPressed: _add,
                   icon: const Icon(Icons.create_new_folder_outlined),
                   label: const Text('添加同步文件夹'),
+                ),
+                // 全部任务（含已移除任务）的删除记录：移除任务后仍可浏览、取回
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  leading: const Icon(Icons.history),
+                  title: const Text('删除记录'),
+                  subtitle: const Text(
+                    '所有文件夹（含已移除的）从手机删除的文件，可从电脑取回',
+                    style: TextStyle(color: NightColors.ash, fontSize: 13),
+                  ),
+                  trailing: const Icon(
+                    Icons.chevron_right,
+                    color: NightColors.ash,
+                  ),
+                  onTap: () => Navigator.of(context).push<void>(
+                    MaterialPageRoute(
+                      builder: (_) =>
+                          SyncLogPage(db: _db!, client: widget.client),
+                    ),
+                  ),
                 ),
                 if (_tasks.isNotEmpty) _backgroundCard(),
               ],
@@ -558,6 +580,7 @@ class SyncTaskPage extends StatefulWidget {
     required this.controller,
     required this.ownServer,
     required this.client,
+    this.storageInfo = PlatformService.storageInfo,
   });
 
   final SyncTask task;
@@ -568,6 +591,9 @@ class SyncTaskPage extends StatefulWidget {
   /// 取回用（`/api/download`）。
   final LfbClient client;
 
+  /// 测试注入（R16 SD 卡判断）。
+  final Future<StorageInfo?> Function() storageInfo;
+
   @override
   State<SyncTaskPage> createState() => _SyncTaskPageState();
 }
@@ -576,6 +602,9 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
   List<SyncFile>? _problems;
   late bool _wifiOnly = widget.task.wifiOnly;
   late SyncTask _task = widget.task;
+
+  /// 该文件夹不能使用删除模式的原因（R16）。
+  String? _deleteBlocked;
 
   @override
   void initState() {
@@ -591,10 +620,12 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
   Future<void> _load() async {
     final p = await widget.db.problemFiles(widget.task.id);
     final t = await widget.db.task(widget.task.id);
+    final block = sdDeleteBlock(widget.task.folder, await widget.storageInfo());
     if (mounted) {
       setState(() {
         _problems = p;
         if (t != null) _task = t;
+        _deleteBlocked = block;
       });
     }
   }
@@ -604,6 +635,25 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
   Future<void> _setMode(String mode, int grace) async {
     final t = _task;
     if (mode == 'delete' && !t.deleteMode) {
+      // R15 / R16：与其他任务的文件夹重叠、SD 卡（Android 10 及以下）→ 不允许改为删除
+      final conflict = deleteModeConflict(
+        await widget.db.tasks(),
+        folder: t.folder,
+        deleteMode: true,
+        exceptId: t.id,
+      );
+      final block = sdDeleteBlock(t.folder, await widget.storageInfo());
+      if (!mounted) return;
+      if (conflict != null || block != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              block ?? '${overlapText(conflict!)}，“确认后删除”的文件夹不能与其他同步文件夹嵌套或重复',
+            ),
+          ),
+        );
+        return;
+      }
       if (!await confirmDeleteMode(context, grace)) return;
     }
     await widget.db.setMode(t.id, mode, graceDays: grace);
@@ -648,8 +698,14 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
       ),
     );
     if (ok != true) return;
-    await widget.controller.removeTask(widget.task.id);
-    if (mounted) Navigator.of(context).pop();
+    final removed = await widget.controller.removeTask(widget.task.id);
+    if (!mounted) return;
+    if (removed) {
+      Navigator.of(context).pop();
+    } else {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('这个文件夹正在后台同步，请稍后再移除')));
+    }
   }
 
   @override
@@ -680,6 +736,7 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
           SyncModePicker(
             mode: t.mode,
             graceDays: t.graceDays,
+            deleteBlocked: _deleteBlocked,
             onMode: (m) => _setMode(m, t.graceDays),
             onGrace: (d) => _setMode(t.mode, d),
           ),
@@ -699,7 +756,7 @@ class _SyncTaskPageState extends State<SyncTaskPage> {
           ListTile(
             leading: const Icon(Icons.history),
             title: const Text('删除记录'),
-            subtitle: const Text('已从手机删除的文件，可从电脑取回', style: faint),
+            subtitle: const Text('这个文件夹已从手机删除的文件，可从电脑取回', style: faint),
             trailing: const Icon(Icons.chevron_right, color: NightColors.ash),
             onTap: () => Navigator.of(context).push<void>(
               MaterialPageRoute(

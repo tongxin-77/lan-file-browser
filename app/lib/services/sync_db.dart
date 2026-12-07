@@ -123,6 +123,8 @@ class SyncFile {
     this.delEligible = false,
     this.noDelete = false,
     this.checksumFails = 0,
+    this.delRetries = 0,
+    this.delRetryAt,
   });
 
   factory SyncFile.fromRow(Map<String, Object?> r) => SyncFile(
@@ -149,6 +151,8 @@ class SyncFile {
     delEligible: (r['del_eligible'] as int? ?? 0) != 0,
     noDelete: (r['no_delete'] as int? ?? 0) != 0,
     checksumFails: r['checksum_fails'] as int? ?? 0,
+    delRetries: r['del_retries'] as int? ?? 0,
+    delRetryAt: r['del_retry_at'] as int?,
   );
 
   final int taskId;
@@ -189,6 +193,11 @@ class SyncFile {
   /// 本内容 commit 得到 `422 CHECKSUM_MISMATCH` 的次数（与网络错误等的 [errors] 分开，
   /// 第 2 次熔断，08 §9.6）；本地文件变化（新内容）时清零。
   final int checksumFails;
+
+  /// v5：删除流程中“暂时无法确认”（网络、offline、error 等）的连续次数与退避到期时间
+  /// （到期前删除阶段跳过该文件，不挡住其他文件，08 §9.4）。
+  final int delRetries;
+  final int? delRetryAt;
 }
 
 /// 删除日志（08 §9.9），只增；`result` 先记 `pending`，删除后改 `ok` / `failed`。
@@ -288,8 +297,9 @@ class SyncDb {
 
   /// 1：P2 初始；2：租约 `sync_leases`、元数据 `sync_meta`（P3）；
   /// 3：删除模式（P4）`sync_files.del_eligible / no_delete`、`delete_log.share_name`、`sync_verify`；
-  /// 4：`sync_files.checksum_fails`（422 单独计数）。
-  static const _version = 4;
+  /// 4：`sync_files.checksum_fails`（422 单独计数）；
+  /// 5：内容保护 `sync_protect`、删除确认退避 `sync_files.del_retries / del_retry_at`（第 C 批）。
+  static const _version = 5;
 
   static Future<SyncDb>? _shared;
 
@@ -316,6 +326,7 @@ class SyncDb {
             ..._schemaV2,
             ..._schemaV3,
             ..._schemaV4,
+            ..._schemaV5,
           ]) {
             await db.execute(s);
           }
@@ -334,6 +345,15 @@ class SyncDb {
           if (from < 4) {
             for (final s in _schemaV4) {
               await db.execute(s);
+            }
+          }
+          if (from < 5) {
+            for (final s in _schemaV5) {
+              await db.execute(s);
+            }
+            final cols = await db.rawQuery('PRAGMA table_info(sync_files)');
+            if (cols.any((c) => c['name'] == 'sha256')) {
+              await db.execute(_protectUpgraded);
             }
           }
         },
@@ -369,6 +389,19 @@ class SyncDb {
   static const _schemaV4 = [
     'ALTER TABLE sync_files ADD COLUMN checksum_fails INTEGER NOT NULL DEFAULT 0',
   ];
+
+  static const _schemaV5 = [
+    // 内容保护：按 sha256 记住永不删除的内容（取回、重新上传、保留模式时期上传、删除失败），
+    // 改名 / 移动后重新秒传得到的新记录也不会被纳入删除（08 §9.4）
+    'CREATE TABLE sync_protect(sha256 TEXT PRIMARY KEY, why TEXT NOT NULL)',
+    'ALTER TABLE sync_files ADD COLUMN del_retries INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sync_files ADD COLUMN del_retry_at INTEGER',
+  ];
+
+  /// 升级到 v5：已有的保留 / 永不删除记录的内容进入保护（之前保留模式上传的、取回的、重新上传的）。
+  static const _protectUpgraded =
+      "INSERT OR IGNORE INTO sync_protect(sha256, why) SELECT DISTINCT sha256, 'upgrade' "
+      "FROM sync_files WHERE sha256 IS NOT NULL AND (state = 'kept' OR no_delete = 1)";
 
   static const _schema = [
     '''CREATE TABLE sync_tasks(
@@ -472,8 +505,8 @@ class SyncDb {
     {'paused': paused ? 1 : 0, 'pause_reason': paused ? reason : null},
   );
 
-  /// 改处理方式（08 §9.4）。改为保留：先改任务，再把所有尚未删除的 uploaded / waiting_delete
-  /// 转为 kept 并清除可删标记（之后不再删除）。改为删除：只对之后上传的文件生效（已有记录不动）；
+  /// 改处理方式（08 §9.4）。改为保留：先改任务，再保护已上传的内容（[protect]），把所有尚未删除的
+  /// uploaded / waiting_delete 转为 kept 并清除可删标记（之后不再删除）。改为删除：只对之后上传的文件生效（已有记录不动）；
   /// 宽限天数变化时等待删除的文件按新天数重算到期时间。
   Future<void> setMode(int id, String mode, {required int graceDays}) async {
     final del = mode == 'delete';
@@ -482,6 +515,13 @@ class SyncDb {
       'grace_days': graceDays,
     });
     if (!del) {
+      // 先保护内容：之后改名 / 移动再秒传也不会因任务又改回删除而被删
+      await db.rawInsert(
+        "INSERT OR IGNORE INTO sync_protect(sha256, why) SELECT DISTINCT sha256, 'keep' "
+        "FROM sync_files WHERE task_id = ? AND sha256 IS NOT NULL "
+        "AND state IN ('uploaded', 'waiting_delete', 'kept')",
+        [id],
+      );
       await db.rawUpdate(
         "UPDATE sync_files SET state = 'kept', reason = NULL, verified_at = NULL, "
         "delete_after = NULL WHERE task_id = ? AND state IN ('uploaded', 'waiting_delete')",
@@ -549,7 +589,28 @@ class SyncDb {
     return true;
   }
 
-  Future<void> resumeGlobalBreaker() => setMeta(_globalReason, null);
+  /// 用户确认恢复全局熔断：手机时间高水位重置为 [now]（否则时间倒退引起的熔断会立即再次触发），
+  /// 再清除熔断。
+  Future<void> resumeGlobalBreaker(int now) async {
+    await setMeta(clockHighKey, '$now');
+    await setMeta(_globalReason, null);
+  }
+
+  /// 手机时间高水位（`sync_meta`，9.6）。
+  static const clockHighKey = 'clock_high';
+
+  // ---- 内容保护（v5）----
+
+  /// 记住内容 [sha256] 永不删除（[why] 只用于排查）。
+  Future<void> protect(String sha256, String why) => db.rawInsert(
+    'INSERT OR IGNORE INTO sync_protect(sha256, why) VALUES(?, ?)',
+    [sha256, why],
+  );
+
+  Future<bool> isProtected(String sha256) async => (await db.rawQuery(
+    'SELECT 1 FROM sync_protect WHERE sha256 = ?',
+    [sha256],
+  )).isNotEmpty;
 
   /// 记一次 verify 结果，返回最近 50 次中非 ok（offline、error 及请求失败除外）的次数。
   Future<int> recordVerify(int taskId, String status, int now) async {
@@ -612,17 +673,20 @@ class SyncDb {
       DeleteLogEntry.fromRow(r),
   ];
 
-  /// 删除模式下按状态取文件（[dueBy] 非空时只取 `delete_after <= dueBy` 的）。
+  /// 删除模式下按状态取文件（[dueBy] 非空时只取 `delete_after <= dueBy` 的；[readyAt] 非空时
+  /// 跳过退避未到期的）。
   Future<List<SyncFile>> filesIn(
     int taskId,
     String state, {
     int? dueBy,
+    int? readyAt,
   }) async => [
     for (final r in await db.query(
       'sync_files',
       where:
-          'task_id = ? AND state = ?${dueBy == null ? '' : ' AND delete_after <= ?'}',
-      whereArgs: [taskId, state, ?dueBy],
+          'task_id = ? AND state = ?${dueBy == null ? '' : ' AND delete_after <= ?'}'
+          '${readyAt == null ? '' : ' AND (del_retry_at IS NULL OR del_retry_at <= ?)'}',
+      whereArgs: [taskId, state, ?dueBy, ?readyAt],
       orderBy: 'mtime, rel',
     ))
       SyncFile.fromRow(r),
@@ -654,21 +718,104 @@ class SyncDb {
       'del_eligible': 0,
       'no_delete': 1,
     };
-    final n = await db.update(
+    // 先占住记录（已有则忽略，不会主键冲突），再按主键更新为取回后的内容
+    await db.insert('sync_files', {
+      'task_id': taskId,
+      'rel': rel,
+      ...values,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.update(
       'sync_files',
       values,
       where: 'task_id = ? AND rel = ?',
       whereArgs: [taskId, rel],
     );
-    if (n == 0) await insertFile(taskId, rel, values);
   }
 
-  /// 移除任务：只删本地记录，不碰手机与电脑上的任何文件。
-  Future<void> removeTask(int id) => db.transaction((tx) async {
-    await tx.delete('sync_files', where: 'task_id = ?', whereArgs: [id]);
-    await tx.rawDelete('DELETE FROM sync_verify WHERE task_id = ?', [id]);
-    await tx.delete('sync_tasks', where: 'id = ?', whereArgs: [id]);
-  });
+  /// 移除任务：只删本地记录，不碰手机与电脑上的任何文件。调用方须持有该任务的租约。
+  /// 逐条执行（不跨引擎使用事务）：先改为保留（保护已上传的内容，中途被杀也不会再删），
+  /// 再删 sync_files、sync_verify，最后删 sync_tasks；删除日志保留。
+  Future<void> removeTask(int id) async {
+    final t = await task(id);
+    if (t == null) return;
+    await setMode(id, 'keep', graceDays: t.graceDays);
+    await db.delete('sync_files', where: 'task_id = ?', whereArgs: [id]);
+    await db.rawDelete('DELETE FROM sync_verify WHERE task_id = ?', [id]);
+    await db.delete('sync_tasks', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ---- 删除流程的记录更新（08 §9.4、§9.5）----
+
+  /// 首次确认 ok → waiting_delete；到期时间按**此刻**数据库中的宽限天数计算（任务已不在则不会到期）。
+  Future<void> markVerified(int taskId, String rel, int now) => db.rawUpdate(
+    "UPDATE sync_files SET state = 'waiting_delete', verified_at = ?, "
+    'delete_after = ? + (SELECT grace_days FROM sync_tasks WHERE id = ?) * ?, '
+    'del_retries = 0, del_retry_at = NULL '
+    "WHERE task_id = ? AND rel = ? AND state = 'uploaded'",
+    [now, now, taskId, Duration.millisecondsPerDay, taskId, rel],
+  );
+
+  /// 删除流程中暂时无法确认：指数退避（1 分钟起，上限 [maxDeleteBackoff]）。
+  Future<void> backoffDelete(int taskId, String rel, String state, int now) =>
+      db.rawUpdate(
+        'UPDATE sync_files SET del_retries = del_retries + 1, '
+        'del_retry_at = ? + MIN(?, ? << MIN(del_retries, 20)) '
+        'WHERE task_id = ? AND rel = ? AND state = ?',
+        [
+          now,
+          maxDeleteBackoff.inMilliseconds,
+          const Duration(minutes: 1).inMilliseconds,
+          taskId,
+          rel,
+          state,
+        ],
+      );
+
+  static const maxDeleteBackoff = Duration(hours: 6);
+
+  /// 写回执（uploading → uploaded / kept）。是否可删在同一条 UPDATE 中按**此刻**数据库判断：
+  /// 任务为删除模式、该记录未标记永不删除、内容未受保护（08 §9.4）；保留下来的内容记入保护。
+  Future<void> landReceipt(
+    int taskId,
+    String rel, {
+    required String sha256,
+    required int itemId,
+    required String remotePath,
+    required String remoteSha256,
+  }) async {
+    // 任务此刻不是删除模式：先保护内容（保留模式时期上传，08 §9.4）
+    await db.rawInsert(
+      "INSERT OR IGNORE INTO sync_protect(sha256, why) SELECT ?, 'keep' "
+      "WHERE COALESCE((SELECT mode FROM sync_tasks WHERE id = ?), 'keep') != 'delete'",
+      [sha256, taskId],
+    );
+    const eligible =
+        "((SELECT mode FROM sync_tasks WHERE id = ?) = 'delete' AND no_delete = 0 "
+        'AND sha256 = ? AND NOT EXISTS (SELECT 1 FROM sync_protect WHERE sha256 = ?))';
+    await db.rawUpdate(
+      "UPDATE sync_files SET state = CASE WHEN $eligible THEN 'uploaded' ELSE 'kept' END, "
+      'del_eligible = CASE WHEN $eligible THEN 1 ELSE 0 END, '
+      'item_id = ?, remote_path = ?, remote_sha256 = ?, upload_id = NULL, upload_offset = 0, '
+      'errors = 0, checksum_fails = 0, last_error = NULL, next_retry_at = NULL, reason = NULL, '
+      'del_retries = 0, del_retry_at = NULL '
+      'WHERE task_id = ? AND rel = ?',
+      [
+        ...[taskId, sha256, sha256],
+        ...[taskId, sha256, sha256],
+        itemId,
+        remotePath,
+        remoteSha256,
+        taskId,
+        rel,
+      ],
+    );
+    // 判为保留的（运行中被改为保留等）同样保护
+    await db.rawInsert(
+      "INSERT OR IGNORE INTO sync_protect(sha256, why) SELECT sha256, 'keep' "
+      "FROM sync_files WHERE task_id = ? AND rel = ? AND state = 'kept' AND sha256 = ?",
+      [taskId, rel, sha256],
+    );
+  }
 
   // ---- 文件 ----
 
@@ -749,14 +896,22 @@ class SyncDb {
 
   /// 用户“重试 / 重新上传”：error 或 kept 回到 pending（还没算出 sha256 的回到 observing）。
   /// kept 的文件重新上传后永不删除（08 §9.4 “不会自动重回删除”）。
-  Future<void> requeue(int taskId, String rel) => db.rawUpdate(
-    "UPDATE sync_files SET no_delete = CASE WHEN state = 'kept' THEN 1 ELSE no_delete END, "
-    "state = CASE WHEN sha256 IS NULL THEN 'observing' ELSE 'pending' END, "
-    'errors = 0, last_error = NULL, next_retry_at = NULL, '
-    'reason = NULL, upload_id = NULL, upload_offset = 0 '
-    'WHERE task_id = ? AND rel = ? AND state IN (?, ?)',
-    [taskId, rel, SyncState.error, SyncState.kept],
-  );
+  Future<void> requeue(int taskId, String rel) async {
+    // 内容保护：改名 / 移动后重新秒传的新记录同样不删
+    await db.rawInsert(
+      "INSERT OR IGNORE INTO sync_protect(sha256, why) SELECT sha256, 'requeue' "
+      "FROM sync_files WHERE task_id = ? AND rel = ? AND state = 'kept' AND sha256 IS NOT NULL",
+      [taskId, rel],
+    );
+    await db.rawUpdate(
+      "UPDATE sync_files SET no_delete = CASE WHEN state = 'kept' THEN 1 ELSE no_delete END, "
+      "state = CASE WHEN sha256 IS NULL THEN 'observing' ELSE 'pending' END, "
+      'errors = 0, last_error = NULL, next_retry_at = NULL, '
+      'reason = NULL, upload_id = NULL, upload_offset = 0 '
+      'WHERE task_id = ? AND rel = ? AND state IN (?, ?)',
+      [taskId, rel, SyncState.error, SyncState.kept],
+    );
+  }
 
   /// 任务中仍有上传会话的 `upload_id`（移除任务前取消用）。
   Future<List<String>> uploadIds(int taskId) async => [

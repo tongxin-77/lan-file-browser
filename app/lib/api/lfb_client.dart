@@ -579,8 +579,14 @@ class LfbClient {
     ];
   }
 
-  /// `GET /api/download` 的流式响应（取回大文件用，不整文件读入内存）；状态码 ≥ 400 抛 [ApiException]。
-  Future<http.StreamedResponse> openDownload(String share, String path) async {
+  /// `GET /api/download` 的流式响应（取回大文件用，不整文件读入内存）。
+  /// 状态码 ≥ 400 抛 [ApiException]（401 先回调 [onUnauthorized]）；连接、读取错误抛 [NetworkException]。
+  /// 正文有空闲超时：超过 [idle] 没有收到数据（且读取方未暂停）→ 断开连接，流以 [NetworkException] 结束。
+  Future<http.StreamedResponse> openDownload(
+    String share,
+    String path, {
+    Duration idle = const Duration(seconds: 60),
+  }) async {
     final req = http.Request(
       'GET',
       _uri('/api/download', {'share': share, 'path': path}),
@@ -596,10 +602,93 @@ class LfbClient {
     } on http.ClientException {
       throw const NetworkException();
     }
+    final body = _idleGuard(res.stream, idle);
     if (res.statusCode >= 400) {
-      throw parseError(await http.Response.fromStream(res));
+      final List<int> bytes;
+      try {
+        bytes = await http.ByteStream(body).toBytes();
+      } on NetworkException {
+        rethrow;
+      } on Object {
+        throw const NetworkException();
+      }
+      final e = parseError(
+        http.Response.bytes(bytes, res.statusCode, headers: res.headers),
+      );
+      if (e.isUnauthorized && token != null) onUnauthorized?.call();
+      throw e;
     }
-    return res;
+    return http.StreamedResponse(
+      http.ByteStream(body),
+      res.statusCode,
+      contentLength: res.contentLength,
+      request: res.request,
+      headers: res.headers,
+      isRedirect: res.isRedirect,
+      persistentConnection: res.persistentConnection,
+      reasonPhrase: res.reasonPhrase,
+    );
+  }
+
+  /// 给响应正文加空闲超时，并把读取错误统一为 [NetworkException]；超时或出错时取消原始流（断开连接）。
+  static Stream<List<int>> _idleGuard(Stream<List<int>> src, Duration idle) {
+    late final StreamController<List<int>> out;
+    StreamSubscription<List<int>>? sub;
+    Timer? timer;
+    void fail(Object e) {
+      timer?.cancel();
+      final s = sub;
+      sub = null;
+      s?.cancel();
+      if (!out.isClosed) {
+        out
+          ..addError(e)
+          ..close();
+      }
+    }
+
+    void arm() {
+      timer?.cancel();
+      timer = Timer(
+        idle,
+        () => fail(const NetworkException('下载长时间没有收到数据，已中断')),
+      );
+    }
+
+    out = StreamController<List<int>>(
+      onListen: () {
+        arm();
+        sub = src.listen(
+          (data) {
+            arm();
+            out.add(data);
+          },
+          onError: (Object e) =>
+              fail(e is NetworkException ? e : const NetworkException()),
+          onDone: () {
+            timer?.cancel();
+            sub = null;
+            out.close();
+          },
+          cancelOnError: true,
+        );
+      },
+      onPause: () {
+        timer?.cancel(); // 读取方（写手机存储）暂停时不计空闲
+        sub?.pause();
+      },
+      onResume: () {
+        arm();
+        sub?.resume();
+      },
+      onCancel: () {
+        timer?.cancel();
+        final s = sub;
+        sub = null;
+        return s?.cancel();
+      },
+    );
+    return out.stream;
   }
 
   /// `GET /api/sync/manifest`：本设备在该片库的同步记录（按 itemId 升序分页）。

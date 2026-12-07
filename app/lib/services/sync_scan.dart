@@ -311,6 +311,7 @@ class SyncScanner {
   }
 
   /// 回到 observing：清空哈希、会话、回执与删除标记（新内容；之后按上传时的模式重新判断）。
+  /// 内容保护（`sync_protect`）按 sha256 记录，不随记录清除：改名 / 移动后同一内容仍受保护。
   static Map<String, Object?> _observe(LocalFile f, int now) => {
     'state': SyncState.observing,
     'seen_size': f.size,
@@ -333,6 +334,8 @@ class SyncScanner {
     'last_error': null,
     'next_retry_at': null,
     'reason': null,
+    'del_retries': 0,
+    'del_retry_at': null,
   };
 }
 

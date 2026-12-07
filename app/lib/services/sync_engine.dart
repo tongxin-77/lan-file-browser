@@ -6,6 +6,7 @@ import '../api/lfb_client.dart';
 import 'sync_db.dart';
 import 'sync_delete.dart';
 import 'sync_lease.dart';
+import 'sync_policy.dart';
 import 'sync_scan.dart';
 
 /// 一次运行的结束方式。
@@ -97,6 +98,7 @@ class SyncEngine {
     this.chunkSize = 8 << 20,
     this.maxErrors = 5,
     Future<bool> Function()? hasAccess,
+    Future<StorageInfo?> Function()? storageInfo,
     this.onBreaker,
     void Function(String path)? onDeleted,
     Future<void> Function(File file)? unlinkForTest,
@@ -113,6 +115,7 @@ class SyncEngine {
          clock: clock ?? DateTime.now,
          hasher: hasher ?? sha256OfFile,
          hasAccess: hasAccess,
+         storageInfo: storageInfo,
          onBreaker: onBreaker,
          onDeleted: onDeleted,
          unlinkForTest: unlinkForTest,
@@ -339,8 +342,8 @@ class SyncEngine {
   }
 
   /// 收到回执（08 §9.4 uploading → uploaded）：大小或 sha256 与本地不一致 → error 并熔断；
-  /// 保留模式下 uploaded 立即转为 kept（终态）。删除模式按**此刻**数据库中的任务模式判断
-  /// （运行中被改为保留的不纳入删除），标记为可删（`del_eligible`），除非该文件永不删除。
+  /// 否则由 [SyncDb.landReceipt] 在同一条 UPDATE 中按**此刻**数据库判断是否可删（任务为删除模式、
+  /// 记录未标记永不删除、内容未受保护），不用本次运行开始时的快照；保留模式下直接记为 kept 并保护内容。
   Future<_Outcome> _landed(SyncTask task, SyncFile f, SyncReceipt r) async {
     if (r.size != f.size || r.sha256 != f.sha256) {
       await db.updateFile(task.id, f.rel, {
@@ -353,22 +356,14 @@ class SyncEngine {
       await _trip(task, '电脑回执与手机上的文件不一致：${f.rel}');
       return const _Next();
     }
-    final eligible =
-        (await db.task(task.id))?.deleteMode == true && !f.noDelete;
-    await db.updateFile(task.id, f.rel, {
-      'state': eligible ? SyncState.uploaded : SyncState.kept,
-      'del_eligible': eligible ? 1 : 0,
-      'item_id': r.itemId,
-      'remote_path': r.path,
-      'remote_sha256': r.sha256,
-      'upload_id': null,
-      'upload_offset': 0,
-      'errors': 0,
-      'checksum_fails': 0,
-      'last_error': null,
-      'next_retry_at': null,
-      'reason': null,
-    });
+    await db.landReceipt(
+      task.id,
+      f.rel,
+      sha256: f.sha256!,
+      itemId: r.itemId,
+      remotePath: r.path,
+      remoteSha256: r.sha256,
+    );
     return const _Next(landed: true);
   }
 

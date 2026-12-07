@@ -4,8 +4,10 @@ import 'package:flutter/foundation.dart';
 
 import '../api/api_exception.dart';
 import '../api/lfb_client.dart';
+import 'platform.dart';
 import 'sync_db.dart';
 import 'sync_lease.dart';
+import 'sync_policy.dart';
 import 'sync_scan.dart';
 
 /// [SyncDeleter.deleteSyncedFile] 的结果。
@@ -22,8 +24,12 @@ enum DeleteOutcome {
   /// 转为保留（verify 非 ok、路径不安全、删除失败）。
   kept,
 
-  /// 暂时无法确认（网络、offline、error、请求失败）：未删，原地等待下次。
+  /// 该文件暂时无法确认（offline、error、请求失败、读取失败）：未删，原地等待；
+  /// 删除阶段给它记退避后继续处理其他文件。
   retry,
+
+  /// 电脑连不上（网络错误、超时）：未删，原地等待；删除阶段记退避后结束本次。
+  unreachable,
 }
 
 /// 熔断通知：[task] 为 null 表示全局熔断。
@@ -42,10 +48,11 @@ class SyncDeleter {
     required this.clock,
     required this.hasher,
     this.hasAccess,
+    Future<StorageInfo?> Function()? storageInfo,
     this.onBreaker,
     this.onDeleted,
     this.unlinkForTest,
-  });
+  }) : storageInfo = storageInfo ?? PlatformService.storageInfo;
 
   final SyncDb db;
   final LfbClient client;
@@ -54,6 +61,9 @@ class SyncDeleter {
 
   /// 全部文件访问权限；null 视为没有（不删）。
   final Future<bool> Function()? hasAccess;
+
+  /// 系统 API 级别与主存储根（R16）；取不到（null）不删。
+  final Future<StorageInfo?> Function() storageInfo;
   final BreakerNotice? onBreaker;
 
   /// 删除成功后（通知媒体库刷新）。
@@ -69,11 +79,13 @@ class SyncDeleter {
   /// 手机时间相比记录的最高时间倒退超过此值 → 全局熔断（宽限期计时不可信）。
   static const clockBackLimit = Duration(hours: 1);
 
-  static const _clockHigh = 'clock_high';
+  static const _clockHigh = SyncDb.clockHighKey;
 
   int get _now => clock().millisecondsSinceEpoch;
 
   /// 删除阶段，返回本次删除的文件数。须持有该任务的租约；[stopped] 为真时在文件之间停止。
+  /// 某个文件暂时无法确认（[DeleteOutcome.retry]）→ 给它记退避、继续后面的文件；
+  /// 电脑连不上（[DeleteOutcome.unreachable]）→ 记退避并结束本次。
   Future<int> runPhase(
     SyncTask task,
     LeaseHolder lease,
@@ -87,20 +99,30 @@ class SyncDeleter {
     }
     final t = await db.task(task.id);
     if (t == null || !t.deleteMode || t.paused || !await _clockOk()) return 0;
-    for (final f in await db.filesIn(t.id, SyncState.uploaded)) {
+    for (final f in await db.filesIn(t.id, SyncState.uploaded, readyAt: _now)) {
       if (stopped() || lease.lost) return 0;
-      if (!await _firstVerify(t, f)) return 0;
+      final out = await _firstVerify(t, f);
+      if (out == DeleteOutcome.retry || out == DeleteOutcome.unreachable) {
+        await db.backoffDelete(t.id, f.rel, SyncState.uploaded, _now);
+      }
+      if (out == DeleteOutcome.unreachable || out == DeleteOutcome.refused) {
+        return 0;
+      }
     }
     var deleted = 0;
     for (final f in await db.filesIn(
       t.id,
       SyncState.waitingDelete,
       dueBy: _now,
+      readyAt: _now,
     )) {
       if (stopped() || lease.lost) break;
       final out = await deleteSyncedFile(t.id, f.rel, lease);
       if (out == DeleteOutcome.deleted) deleted++;
-      if (out == DeleteOutcome.retry) break; // 电脑暂时无法确认：下次再试
+      if (out == DeleteOutcome.retry || out == DeleteOutcome.unreachable) {
+        await db.backoffDelete(t.id, f.rel, SyncState.waitingDelete, _now);
+      }
+      if (out == DeleteOutcome.unreachable) break; // 电脑连不上：下次再试
       final cur = await db.task(t.id);
       if (cur == null || !cur.deleteMode || cur.breaker) break;
       if (await db.globalBreaker() != null) break;
@@ -108,42 +130,43 @@ class SyncDeleter {
     return deleted;
   }
 
-  /// 首次确认（08 §9.4 uploaded → waiting_delete）；返回 false 表示应停止本阶段。
-  Future<bool> _firstVerify(SyncTask t, SyncFile f) async {
+  /// 首次确认（08 §9.4 uploaded → waiting_delete）。返回 null 表示已处理（含转保留 / 重新观察 /
+  /// 进入等待删除）；[DeleteOutcome.retry] / [DeleteOutcome.unreachable] 为暂时无法确认；
+  /// [DeleteOutcome.refused] 为应停止本阶段（授权失效）。
+  Future<DeleteOutcome?> _firstVerify(SyncTask t, SyncFile f) async {
     if (!f.delEligible ||
         f.noDelete ||
         f.itemId == null ||
         f.size == null ||
         f.sha256 == null ||
-        f.remoteSha256 != f.sha256) {
+        f.remoteSha256 != f.sha256 ||
+        await db.isProtected(f.sha256!)) {
       await _set(f, {'state': SyncState.kept, 'del_eligible': 0});
-      return true;
+      return null;
     }
     final path = '${t.folder}/${f.rel}';
     if (!await _same(path, f.size!, f.mtime)) {
       await _requeue(f, path);
-      return true;
+      return null;
     }
     final status = await _verify(t, f.itemId!, f.size!, f.sha256!);
     final out = await _onVerify(t, f, status);
-    if (out == DeleteOutcome.retry) return false;
-    if (out != null) return true;
-    final now = _now;
-    await _set(f, {
-      'state': SyncState.waitingDelete,
-      'verified_at': now,
-      'delete_after': now + t.graceDays * Duration.millisecondsPerDay,
-    });
-    return true;
+    if (out == DeleteOutcome.kept) return null;
+    if (out != null) return out;
+    // 到期时间按此刻数据库中的宽限天数（期间用户可能改了）
+    await db.markVerified(t.id, f.rel, _now);
+    return null;
   }
 
-  /// **唯一**删除手机文件的地方（08 §9.5、R3、R4、R7、R8、R11、R13）。检查顺序：
+  /// **唯一**删除手机文件的地方（08 §9.5、R3、R4、R7、R8、R11、R13、R15、R16）。检查顺序：
   /// ① 持有租约（数据库中续期成功）→ ② 任务仍为删除模式、未暂停、未熔断（含全局）、连接的是任务的电脑、
   /// 手机时间可信 → ③ 记录为 `waiting_delete`、在删除模式下上传、未标记永不删除、回执 sha256 与本地一致、
-  /// 宽限期已满 → ④ 全部文件访问权限 → ⑤ 路径在任务文件夹内且是普通文件（规范化后比对，不是目录 / 链接）
-  /// → ⑥ 本地 size、mtime 与上传时一致，全量重算 sha256 一致，重算后再比一次 size、mtime →
-  /// ⑦ 当场 verify（电脑从磁盘全量重读）返回 ok → 复核 ①–⑥（verify 期间可能变化）→
-  /// ⑧ 先写删除日志（失败不删）→ 再查一次任务与记录 → 删除单个文件 → 确认文件已不在 → 更新日志与状态。
+  /// 首次确认时间 + **当前**宽限天数已到、内容未受保护 → ④ 没有其他任务的文件夹覆盖该文件（R15）、
+  /// 不是 Android 10 及以下的 SD 卡（R16）→ ⑤ 全部文件访问权限 → ⑥ 路径在任务文件夹内且是普通文件
+  /// （规范化后比对，不是目录 / 链接）→ ⑦ 本地 size、mtime 与上传时一致，全量重算 sha256 一致，
+  /// 重算后再比一次 size、mtime → ⑧ 当场 verify（电脑从磁盘全量重读）返回 ok → 复核 ①–⑦
+  /// （verify 期间可能变化）→ ⑨ 先写删除日志（失败不删）→ 再查一次任务、记录、内容保护与覆盖 →
+  /// 删除单个文件 → 确认文件已不在 → 更新日志与状态。
   Future<DeleteOutcome> deleteSyncedFile(
     int taskId,
     String rel,
@@ -158,15 +181,19 @@ class SyncDeleter {
     if (task == null || !await _taskReady(task)) return DeleteOutcome.refused;
     // ③ 记录
     var f = await db.file(taskId, rel);
-    if (f == null || !_fileReady(f)) return DeleteOutcome.refused;
+    if (f == null || !await _fileReady(f, task)) return DeleteOutcome.refused;
     final size = f.size!, mtime = f.mtime!, sha = f.sha256!, itemId = f.itemId!;
-    // ④ 权限
+    // ④ 覆盖与存储位置
+    final scope = await _scope(task, rel);
+    if (scope == _Scope.unknown) return DeleteOutcome.refused;
+    if (scope case _Scope(:final reason?)) return _keep(f, reason);
+    // ⑤ 权限
     if (!await _accessOk()) return DeleteOutcome.refused;
-    // ⑤ 路径
+    // ⑥ 路径
     final (path, missing) = await _localPath(task.folder, rel);
     if (missing) return DeleteOutcome.refused; // 已不在手机上：扫描时清理记录
     if (path == null) return _keep(f, '手机上的路径不是同步文件夹内的普通文件');
-    // ⑥ 本地复核 + 全量重算
+    // ⑦ 本地复核 + 全量重算
     if (!await _same(path, size, mtime)) return _requeue(f, path);
     final String local;
     try {
@@ -179,7 +206,7 @@ class SyncDeleter {
       return _requeue(f, path, noDelete: true);
     }
     if (!await _same(path, size, mtime)) return _requeue(f, path);
-    // ⑦ 当场 verify（请求带本地重算的 sha256 与 size；ok = 电脑磁盘上的内容与之一致）
+    // ⑧ 当场 verify（请求带本地重算的 sha256 与 size；ok = 电脑磁盘上的内容与之一致）
     final status = await _verify(task, itemId, size, local);
     final bad = await _onVerify(task, f, status);
     if (bad != null) return bad;
@@ -189,7 +216,8 @@ class SyncDeleter {
     if (task == null || !await _taskReady(task)) return DeleteOutcome.refused;
     f = await db.file(taskId, rel);
     if (f == null ||
-        !_fileReady(f) ||
+        !await _fileReady(f, task) ||
+        await _scope(task, rel) != _Scope.ok ||
         f.sha256 != local ||
         f.size != size ||
         f.mtime != mtime ||
@@ -201,7 +229,7 @@ class SyncDeleter {
       return DeleteOutcome.refused;
     }
     if (!await _same(path, size, mtime)) return _requeue(f, path);
-    // ⑧ 先写删除日志（R11）
+    // ⑨ 先写删除日志（R11）
     final int logId;
     try {
       logId = await db.insertDeleteLog(
@@ -221,7 +249,8 @@ class SyncDeleter {
     if (last == null ||
         !await _taskReady(last) ||
         row == null ||
-        !_fileReady(row)) {
+        !await _fileReady(row, last) ||
+        await _scope(last, rel) != _Scope.ok) {
       await _finishLog(logId, 'cancelled');
       return DeleteOutcome.refused;
     }
@@ -250,6 +279,7 @@ class SyncDeleter {
         'reason': '删除失败',
         'no_delete': 1,
       });
+      await _protect(local, 'delete_failed');
       return DeleteOutcome.kept;
     }
     await _set(f, {'state': SyncState.deleted});
@@ -267,7 +297,9 @@ class SyncDeleter {
       await db.globalBreaker() == null &&
       await _clockOk();
 
-  bool _fileReady(SyncFile f) =>
+  /// 记录可删：到期时间取记录的 `delete_after` 与“首次确认时间 + 任务**当前**宽限天数”中较晚的；
+  /// 内容未受保护。
+  Future<bool> _fileReady(SyncFile f, SyncTask t) async =>
       f.state == SyncState.waitingDelete &&
       f.delEligible &&
       !f.noDelete &&
@@ -278,7 +310,37 @@ class SyncDeleter {
       f.remoteSha256 == f.sha256 &&
       f.verifiedAt != null &&
       f.deleteAfter != null &&
-      _now >= f.deleteAfter!;
+      _now >= f.deleteAfter! &&
+      _now >= f.verifiedAt! + t.graceDays * Duration.millisecondsPerDay &&
+      !await db.isProtected(f.sha256!);
+
+  /// ④ 覆盖与存储位置：其他任务的文件夹覆盖该文件（R15）、Android 10 及以下的 SD 卡（R16）
+  /// → 带原因（转保留）；存储信息取不到 → [_Scope.unknown]（不删，原地等待）。
+  Future<_Scope> _scope(SyncTask t, String rel) async {
+    final path = '${t.folder}/$rel';
+    for (final o in await db.tasks()) {
+      if (o.id != t.id && pathWithin(path, o.folder)) {
+        return _Scope('${overlapText(o)}，不删除');
+      }
+    }
+    final StorageInfo? info;
+    try {
+      info = await storageInfo();
+    } on Object {
+      return _Scope.unknown;
+    }
+    if (info == null) return _Scope.unknown;
+    final block = sdDeleteBlock(t.folder, info);
+    return block == null ? _Scope.ok : _Scope(block);
+  }
+
+  Future<void> _protect(String sha, String why) async {
+    try {
+      await db.protect(sha, why);
+    } on Object {
+      // 记录本身已是 kept + no_delete
+    }
+  }
 
   Future<bool> _accessOk() async {
     try {
@@ -339,29 +401,42 @@ class SyncDeleter {
 
   // ---- verify ----
 
-  /// 单条 verify；请求失败、结果与请求不符返回 null（401 另行全局熔断）。
-  Future<String?> _verify(SyncTask t, int itemId, int size, String sha) async {
+  /// 单条 verify；返回服务端给出的状态，或 [_unreachable]（网络错误、超时）、[_unauthorized]（401，
+  /// 另行全局熔断）、[_failed]（其他错误响应、结果无法识别或与请求不符）。
+  Future<String> _verify(SyncTask t, int itemId, int size, String sha) async {
     try {
       final r = await client.syncVerify(t.shareId, [
         (itemId: itemId, size: size, sha256: sha),
       ]);
-      if (r.length != 1 || r.single.itemId != itemId) return null;
+      if (r.length != 1 || r.single.itemId != itemId) return _failed;
       return r.single.status;
     } on ApiException catch (e) {
-      if (e.isUnauthorized) await _tripGlobal('电脑拒绝了本机的授权');
-      return null;
+      if (!e.isUnauthorized) return _failed;
+      await _tripGlobal('电脑拒绝了本机的授权');
+      return _unauthorized;
     } on NetworkException {
-      return null;
+      return _unreachable;
     }
   }
+
+  static const _unreachable = '#unreachable';
+  static const _unauthorized = '#unauthorized';
+  static const _failed = '#failed';
 
   /// 按 08 §6.5 处理 verify 结果；ok 返回 null，其他返回该文件的去向。记失败率，必要时熔断。
   Future<DeleteOutcome?> _onVerify(
     SyncTask t,
     SyncFile f,
-    String? status,
+    String status,
   ) async {
-    if (status == null) return DeleteOutcome.retry;
+    switch (status) {
+      case _unreachable:
+        return DeleteOutcome.unreachable;
+      case _unauthorized:
+        return DeleteOutcome.refused;
+      case _failed:
+        return DeleteOutcome.retry;
+    }
     final bad = await db.recordVerify(t.id, status, _now);
     switch (status) {
       case 'ok':
@@ -425,6 +500,8 @@ class SyncDeleter {
       'verified_at': null,
       'delete_after': null,
       'del_eligible': 0,
+      'del_retries': 0,
+      'del_retry_at': null,
       if (noDelete) 'no_delete': 1,
     });
     return DeleteOutcome.requeued;
@@ -456,4 +533,15 @@ class SyncDeleter {
       await _finishLog(g.id, gone ? 'ok' : 'cancelled');
     }
   }
+}
+
+/// [SyncDeleter._scope] 的结果：[reason] 非 null 为不能删除的原因（转保留）。
+class _Scope {
+  const _Scope(this.reason);
+  final String? reason;
+
+  static const ok = _Scope(null);
+
+  /// 存储信息取不到：不删，原地等待。
+  static const unknown = _Scope('');
 }

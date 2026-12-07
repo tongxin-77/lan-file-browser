@@ -183,6 +183,19 @@ class PlatformService {
     }
   }
 
+  /// 系统 API 级别与主存储（内部存储）根目录（08 §9.1 R16：Android 10 及以下不删 SD 卡上的文件）；
+  /// 失败（非 Android）为 null。前台与后台引擎都可用（`PlatformCommon`）。
+  static Future<StorageInfo?> storageInfo() async {
+    try {
+      final m = await _channel.invokeMapMethod<String, Object?>('storageInfo');
+      final sdk = m?['sdk'], primary = m?['primary'];
+      if (sdk is! int || primary is! String || primary.isEmpty) return null;
+      return StorageInfo(sdk: sdk, primary: primary);
+    } on Exception {
+      return null;
+    }
+  }
+
   // ---- 手机文件夹同步 P3：后台调度（08 §9.7） ----
 
   /// 当前网络：有无 Wi-Fi / 有线、是否不计费；失败（非 Android）为 null。

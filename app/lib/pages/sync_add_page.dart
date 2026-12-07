@@ -8,6 +8,7 @@ import '../models/server.dart';
 import '../models/share.dart';
 import '../services/platform.dart';
 import '../services/sync_db.dart';
+import '../services/sync_policy.dart';
 import '../services/sync_scan.dart';
 import '../theme.dart';
 
@@ -56,6 +57,7 @@ class SyncModePicker extends StatelessWidget {
     required this.graceDays,
     required this.onMode,
     required this.onGrace,
+    this.deleteBlocked,
   });
 
   final String mode;
@@ -63,13 +65,18 @@ class SyncModePicker extends StatelessWidget {
   final ValueChanged<String> onMode;
   final ValueChanged<int> onGrace;
 
+  /// 非 null 时“确认后删除”置灰并显示此原因（如 SD 卡）。
+  final String? deleteBlocked;
+
   @override
   Widget build(BuildContext context) {
     const faint = TextStyle(color: NightColors.ash, height: 1.5);
     return RadioGroup<String>(
       groupValue: mode,
       onChanged: (v) {
-        if (v != null && v != mode) onMode(v);
+        if (v == null || v == mode) return;
+        if (v == 'delete' && deleteBlocked != null) return;
+        onMode(v);
       },
       child: Column(
         children: [
@@ -78,10 +85,14 @@ class SyncModePicker extends StatelessWidget {
             title: Text('保留手机上的文件'),
             subtitle: Text('上传后不删除', style: faint),
           ),
-          const RadioListTile<String>(
+          RadioListTile<String>(
             value: 'delete',
-            title: Text('确认后删除手机上的文件'),
-            subtitle: Text('确认电脑上已完整保存后删除，可从电脑取回', style: faint),
+            enabled: deleteBlocked == null || mode == 'delete',
+            title: const Text('确认后删除手机上的文件'),
+            subtitle: Text(
+              deleteBlocked ?? '确认电脑上已完整保存后删除，可从电脑取回',
+              style: faint,
+            ),
           ),
           if (mode == 'delete')
             ListTile(
@@ -113,11 +124,15 @@ class SyncAddPage extends StatefulWidget {
     required this.server,
     required this.client,
     required this.db,
+    this.storageInfo = PlatformService.storageInfo,
   });
 
   final SavedServer server;
   final LfbClient client;
   final SyncDb db;
+
+  /// 测试注入（R16 SD 卡判断）。
+  final Future<StorageInfo?> Function() storageInfo;
 
   @override
   State<SyncAddPage> createState() => _SyncAddPageState();
@@ -133,6 +148,9 @@ class _SyncAddPageState extends State<SyncAddPage> {
   String _mode = 'keep';
   int _grace = 7;
   bool _saving = false;
+
+  /// 所选文件夹不能使用删除模式的原因（R16）。
+  String? _deleteBlocked;
 
   @override
   void initState() {
@@ -168,9 +186,13 @@ class _SyncAddPageState extends State<SyncAddPage> {
       context,
     ).push<String>(MaterialPageRoute(builder: (_) => const FolderPickerPage()));
     if (path == null || !mounted) return;
+    final block = sdDeleteBlock(path, await widget.storageInfo());
+    if (!mounted) return;
     setState(() {
       _folder = path;
       _name.text = legalFolderName(path.substring(path.lastIndexOf('/') + 1));
+      _deleteBlocked = block;
+      if (block != null) _mode = 'keep';
     });
   }
 
@@ -179,7 +201,8 @@ class _SyncAddPageState extends State<SyncAddPage> {
     final name = legalFolderName(_name.text.trim());
     if (share == null || folder == null) return;
     setState(() => _saving = true);
-    final dup = (await widget.db.tasks()).any(
+    final tasks = await widget.db.tasks();
+    final dup = tasks.any(
       (t) =>
           t.serverId == widget.server.serverId &&
           t.shareId == share.id &&
@@ -190,6 +213,29 @@ class _SyncAddPageState extends State<SyncAddPage> {
       setState(() => _saving = false);
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('这个文件夹已经在同步到该片库')));
+      return;
+    }
+    // R15：与已有任务的文件夹重叠且任一方为删除模式 → 不允许
+    final conflict = deleteModeConflict(
+      tasks,
+      folder: folder,
+      deleteMode: _mode == 'delete',
+    );
+    final block = _mode == 'delete'
+        ? sdDeleteBlock(folder, await widget.storageInfo())
+        : null;
+    if (conflict != null || block != null) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            block ??
+                '${overlapText(conflict!)}，其中有“确认后删除”的文件夹不能嵌套或重复。'
+                    '请换一个文件夹，或都改为保留',
+          ),
+        ),
+      );
       return;
     }
     await widget.db.addTask(
@@ -265,6 +311,7 @@ class _SyncAddPageState extends State<SyncAddPage> {
           SyncModePicker(
             mode: _mode,
             graceDays: _grace,
+            deleteBlocked: _deleteBlocked,
             onMode: (m) async {
               if (m == 'delete' && !await confirmDeleteMode(context, _grace)) {
                 return;

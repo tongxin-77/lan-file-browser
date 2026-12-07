@@ -45,6 +45,13 @@ object PlatformCommon {
             // 手机文件夹同步（docs/08-sync.md 9.1、9.7）
             "hasAllFilesAccess" -> result.success(hasAllFilesAccess(ctx))
             "networkState" -> result.success(networkState(ctx))
+            // Android 10 及以下不删 SD 卡上的文件（docs/08-sync.md R16）：API 级别 + 主存储根
+            "storageInfo" -> result.success(
+                mapOf(
+                    "sdk" to Build.VERSION.SDK_INT,
+                    "primary" to Environment.getExternalStorageDirectory().absolutePath,
+                )
+            )
             "setPlaybackActive" -> {
                 SyncBridge.setPlaying(call.arguments == true)
                 result.success(null)

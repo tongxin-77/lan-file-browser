@@ -37,3 +37,69 @@ final playbackActive = ValueNotifier<bool>(false);
 
 /// 播放时暂停上传的提示。
 const playbackPausedText = '正在播放视频，上传已暂停';
+
+// ---- 删除保护（第 C 批，08 §4 R15、R16）----
+
+/// 规范化的路径段：`/`（及 `\`）分段，去掉空段与 `.`，处理 `..`；小写
+/// （Android 共享存储大小写不敏感：宁可多判重叠，也不漏判）。
+List<String> _segs(String path) {
+  final out = <String>[];
+  for (final s in path.replaceAll(r'\', '/').split('/')) {
+    if (s.isEmpty || s == '.') continue;
+    if (s == '..') {
+      if (out.isNotEmpty) out.removeLast();
+      continue;
+    }
+    out.add(s.toLowerCase());
+  }
+  return out;
+}
+
+/// [path] 与 [folder] 相同或在其下（按路径段比较：`/DCIM2` 不在 `/DCIM` 下）。
+bool pathWithin(String path, String folder) {
+  final p = _segs(path), f = _segs(folder);
+  if (p.length < f.length) return false;
+  for (var i = 0; i < f.length; i++) {
+    if (p[i] != f[i]) return false;
+  }
+  return true;
+}
+
+/// 两个文件夹相同或互为祖先 / 子孙。
+bool foldersOverlap(String a, String b) => pathWithin(a, b) || pathWithin(b, a);
+
+/// 新建任务或把任务改为“确认后删除”时的冲突（R15）：只要一方是删除模式且文件夹重叠，
+/// 返回冲突的已有任务（不论片库、电脑）；两方都是保留时允许。[exceptId] 为正在修改的任务自身。
+SyncTask? deleteModeConflict(
+  Iterable<SyncTask> tasks, {
+  required String folder,
+  required bool deleteMode,
+  int? exceptId,
+}) {
+  for (final t in tasks) {
+    if (t.id == exceptId || (!deleteMode && !t.deleteMode)) continue;
+    if (foldersOverlap(t.folder, folder)) return t;
+  }
+  return null;
+}
+
+/// 与任务 [t] 文件夹重叠的提示。
+String overlapText(SyncTask t) =>
+    '与同步文件夹“${t.folderName}”（${t.folder}，到 ${t.shareName}）重叠';
+
+/// 原生 `storageInfo`：系统 API 级别与主存储（内部存储）根目录。
+class StorageInfo {
+  const StorageInfo({required this.sdk, required this.primary});
+  final int sdk;
+  final String primary;
+}
+
+const sdDeleteBlockedText = '系统不允许删除 SD 卡上的文件（Android 10 及以下）';
+
+/// 不能使用“确认后删除”的原因（R16）；可以删除返回 null。Android 10（API 29）及以下
+/// 应用不能删除可移除存储（SD 卡等非主存储）上的文件；[info] 为 null（取不到）同样不允许。
+String? sdDeleteBlock(String folder, StorageInfo? info) {
+  if (info == null) return '无法确认文件夹所在的存储位置，暂不提供删除';
+  if (info.sdk >= 30 || pathWithin(folder, info.primary)) return null;
+  return sdDeleteBlockedText;
+}

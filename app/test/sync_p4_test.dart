@@ -9,6 +9,7 @@ import 'package:lfb_app/services/sync_db.dart';
 import 'package:lfb_app/services/sync_delete.dart';
 import 'package:lfb_app/services/sync_engine.dart';
 import 'package:lfb_app/services/sync_lease.dart';
+import 'package:lfb_app/services/sync_policy.dart';
 import 'package:lfb_app/services/sync_restore.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -87,6 +88,8 @@ void main() {
     hasher: hasher,
     chunkSize: 4,
     hasAccess: () async => access,
+    storageInfo: () async =>
+        const StorageInfo(sdk: 33, primary: '/storage/emulated/0'),
     onBreaker: (task, reason) => breakers.add(reason),
     unlinkForTest:
         unlink ??
@@ -324,7 +327,7 @@ void main() {
       srv.intercept = null;
       await e.run(await reload(t), lease: l);
       expect(exists('a.jpg'), isTrue, reason: '全局熔断后不删');
-      await db.resumeGlobalBreaker();
+      await db.resumeGlobalBreaker(now.millisecondsSinceEpoch);
       await e.run(await reload(t), lease: l);
       expect(exists('a.jpg'), isFalse);
     });
@@ -833,9 +836,8 @@ void main() {
       await e.run(await reload(t), lease: l);
       expect(await db.globalBreaker(), isNotNull);
       expect(exists('a.jpg'), isTrue);
-      // 倒退不足 1 小时不熔断
-      await db.resumeGlobalBreaker();
-      await db.setMeta('clock_high', '${now.millisecondsSinceEpoch + 1000}');
+      // 用户确认恢复：高水位重置为当前时间，不会因同一次倒退再次熔断
+      await db.resumeGlobalBreaker(now.millisecondsSinceEpoch);
       await e.run(await reload(t), lease: l);
       expect(await db.globalBreaker(), isNull);
       expect(exists('a.jpg'), isFalse);

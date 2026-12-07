@@ -187,16 +187,40 @@ class SyncController extends ChangeNotifier {
     }
   }
 
-  /// 移除任务：先停止，取消服务端仍在的上传会话（08 §6.4a，失败不影响），再删本地记录。
-  /// 不碰手机与电脑上的任何文件。
-  Future<void> removeTask(int taskId) async {
+  /// 移除任务：先停止（等本控制器的运行在块之间停下，最多 [removeWait]），取该任务的租约
+  /// （后台或其他执行者仍在运行 → 返回 false，不移除），取消服务端仍在的上传会话
+  /// （08 §6.4a，失败不影响），再逐条删本地记录（[SyncDb.removeTask]）。不碰手机与电脑上的任何文件。
+  Future<bool> removeTask(int taskId) async {
     stop(taskId);
-    final ids = await db.uploadIds(taskId);
-    await db.removeTask(taskId);
-    for (final id in ids) {
-      await engine.cancelSession(id);
+    final r = run(taskId);
+    final until = DateTime.now().add(removeWait);
+    while ((r.running || r.refreshing) && DateTime.now().isBefore(until)) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    final lease = await LeaseHolder.acquire(
+      db,
+      taskId,
+      _execOwner(),
+      clock: clock,
+      ttl: leaseTtl,
+      heartbeat: heartbeat,
+      maxActive: 1 << 30, // 移除不占上传的并发名额
+    );
+    if (lease == null) return false;
+    try {
+      final ids = await db.uploadIds(taskId);
+      await db.removeTask(taskId);
+      for (final id in ids) {
+        await engine.cancelSession(id);
+      }
+    } finally {
+      await lease.release();
+    }
+    return true;
   }
+
+  /// 移除任务时等待本控制器的运行停下的最长时间。
+  static const removeWait = Duration(seconds: 10);
 
   /// 用户“重试 / 重新上传”：从头上传，旧会话通知服务端取消。
   Future<void> requeue(int taskId, String rel) async {

@@ -6,17 +6,19 @@ import '../services/sync_db.dart';
 import '../services/sync_restore.dart';
 import '../theme.dart';
 
-/// 删除记录（08 §9.9）：按时间列出已从手机删除的文件（原路径、电脑上的位置、大小、时间），
+/// 删除记录（08 §9.9）：按时间列出已从手机删除的文件（原路径、电脑上的位置、大小、时间）；
+/// [SyncLogPage.task] 为 null 时列出全部任务（含已移除任务）的记录。
 /// 单条“从电脑取回”：下载回原路径，原路径已有文件时另存为带序号的名字（绝不覆盖），校验后才放到位。
 class SyncLogPage extends StatefulWidget {
   const SyncLogPage({
     super.key,
-    required this.task,
+    this.task,
     required this.db,
     required this.client,
   });
 
-  final SyncTask task;
+  /// null：全部任务（含已移除任务）的删除记录。
+  final SyncTask? task;
   final SyncDb db;
   final LfbClient client;
 
@@ -36,7 +38,7 @@ class _SyncLogPageState extends State<SyncLogPage> {
 
   Future<void> _load() async {
     final logs = [
-      for (final g in await widget.db.deleteLogs(widget.task.id))
+      for (final g in await widget.db.deleteLogs(widget.task?.id))
         if (g.result != 'cancelled') g,
     ];
     if (mounted) setState(() => _logs = logs);
@@ -44,12 +46,17 @@ class _SyncLogPageState extends State<SyncLogPage> {
 
   Future<void> _restore(DeleteLogEntry g) async {
     setState(() => _busy.add(g.id));
-    final r = await restoreFromPc(
-      db: widget.db,
-      client: widget.client,
-      log: g,
-      onRestored: PlatformService.scanMedia,
-    );
+    RestoreResult r;
+    try {
+      r = await restoreFromPc(
+        db: widget.db,
+        client: widget.client,
+        log: g,
+        onRestored: PlatformService.scanMedia,
+      );
+    } on Object {
+      r = const RestoreResult(message: '取回失败，请稍后重试');
+    }
     if (!mounted) return;
     setState(() => _busy.remove(g.id));
     ScaffoldMessenger.of(context)
