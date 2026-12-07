@@ -9,6 +9,7 @@ import (
 	"lfb/server/internal/activity"
 	"lfb/server/internal/config"
 	"lfb/server/internal/organize"
+	"lfb/server/internal/syncup"
 	"lfb/server/internal/thumb"
 	"lfb/server/internal/update"
 	"lfb/server/internal/web"
@@ -27,6 +28,7 @@ type Server struct {
 	Updates   *update.Checker   // 检查更新与 APK 缓存（02 文档第 5 节）
 	Organizer *organize.Manager // 自动整理调度（06 文档）
 	Recycler  organize.Recycler // /api/delete 移入回收站；nil = organize.ShellRecycler
+	Sync      *syncup.Service   // 手机文件夹同步（08 文档）
 
 	vault vaultState // 加密片库解锁会话（04 文档），首次使用时创建
 }
@@ -40,7 +42,7 @@ func (s *Server) port() int {
 }
 
 // Handler 注册全部路由。处理函数见 auth_handlers.go、admin_handlers.go、file_handlers.go，
-// P2 见 media_、progress_、thumb_、vault_、organize_handlers.go；P3 见 delete_handlers.go。
+// P2 见 media_、progress_、thumb_、vault_、organize_handlers.go；P3 见 delete_handlers.go；同步见 sync_handlers.go。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -83,6 +85,14 @@ func (s *Server) Handler() http.Handler {
 
 	// 文件（03 文档 P3）
 	mux.HandleFunc("POST /api/delete", s.requireDevice(s.handleDelete))
+
+	// 手机文件夹同步（08 文档第 6 节）：仅 Bearer，不加入 ?t= 白名单
+	mux.HandleFunc("POST /api/sync/init", s.requireDevice(s.handleSyncInit))
+	mux.HandleFunc("PUT /api/sync/upload/{id}", s.requireDevice(s.handleSyncPut))
+	mux.HandleFunc("GET /api/sync/upload/{id}", s.requireDevice(s.handleSyncStatus)) // 含 HEAD
+	mux.HandleFunc("POST /api/sync/upload/{id}/commit", s.requireDevice(s.handleSyncCommit))
+	mux.HandleFunc("POST /api/sync/verify", s.requireDevice(s.handleSyncVerify))
+	mux.HandleFunc("GET /api/sync/manifest", s.requireDevice(s.handleSyncManifest))
 
 	// 加密片库（04 文档）
 	mux.HandleFunc("POST /api/vault/unlock", s.requireDevice(s.handleVaultUnlock))

@@ -27,6 +27,7 @@ import (
 	"lfb/server/internal/discovery"
 	"lfb/server/internal/organize"
 	"lfb/server/internal/store"
+	"lfb/server/internal/syncup"
 	"lfb/server/internal/thumb"
 	"lfb/server/internal/update"
 )
@@ -96,8 +97,9 @@ func run(dataDir string, port int, updateAPI string, browser bool) error {
 	org := organize.New(organize.Options{Config: cfgStore, DB: db, Activity: act})
 	thumbs := thumb.New(thumbDir, ffmpeg)
 	go thumbs.Prune() // 启动时统计缓存并按上限淘汰
+	syn := syncup.New(db)
 	srv := &api.Server{Config: cfgStore, Auth: svc, Version: version, Port: port, Store: db, Activity: act,
-		Thumbs: thumbs, Updates: updates, Organizer: org}
+		Thumbs: thumbs, Updates: updates, Organizer: org, Sync: syn}
 	hs := api.NewHTTPServer(fmt.Sprintf(":%d", port), srv.Handler())
 
 	// SIGTERM：Windows 关闭控制台窗口、注销、关机（CTRL_CLOSE/LOGOFF/SHUTDOWN_EVENT）
@@ -115,6 +117,17 @@ func run(dataDir string, port int, updateAPI string, browser bool) error {
 	go func() { updates.Run(ctx); close(updDone) }()
 	orgDone := make(chan struct{})
 	go func() { org.Run(ctx); close(orgDone) }()
+	syncDone := make(chan struct{})
+	go func() { // 同步会话：启动时与每小时清理过期会话（08 文档 7.2），不动可续传的临时文件
+		syn.Run(ctx, func() map[string]string {
+			m := map[string]string{}
+			for _, sh := range cfgStore.Get().Shares {
+				m[sh.ID] = sh.Path
+			}
+			return m
+		})
+		close(syncDone)
+	}()
 
 	ln, err := net.Listen("tcp", hs.Addr)
 	if err != nil {
@@ -142,6 +155,7 @@ func run(dataDir string, port int, updateAPI string, browser bool) error {
 	shutdown(hs, 5*time.Second)
 	<-updDone   // 更新检查：取消进行中的下载
 	<-orgDone   // 整理：当前块写完后停止并删除临时文件，之后才能关闭数据库
+	<-syncDone  // 同步清理：关闭数据库前结束
 	act.Close() // 恢复睡眠；之后 defer 依次关闭 keeper、数据库
 	return nil
 }

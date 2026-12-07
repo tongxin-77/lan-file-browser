@@ -174,6 +174,9 @@ func numbered(name string, i int) string {
 	return fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext)
 }
 
+// Numbered 同 numbered，供手机同步（internal/syncup）复用同一重名规则。
+func Numbered(name string, i int) string { return numbered(name, i) }
+
 // chooseName 在 dir 下为 name 选最终名：同名且大小、指纹相同 → dup 为 true（重复）；不同 → 加 (1)、(2)…
 func chooseName(root *os.Root, dir, name string, size int64, fp string) (final string, dup bool, err error) {
 	for i := 0; i < 10000; i++ {

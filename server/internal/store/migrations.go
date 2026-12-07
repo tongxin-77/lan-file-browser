@@ -14,6 +14,7 @@ import (
 //	200–299   自动整理（migrations_organize.go）
 //	300–399   缩略图等其他功能
 //	400–499   设备（devices.json 迁入，如需要）
+//	500–599   手机文件夹同步（migrations_sync.go）
 //
 // 已应用的版本逐条记录在 schema_version 表；启动时按版本升序执行所有未应用的迁移，
 // 因此低号段的迁移晚于高号段加入也会被执行。
