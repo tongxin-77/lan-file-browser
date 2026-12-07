@@ -173,13 +173,16 @@ class PlatformService {
     }
   }
 
-  /// 去开启全部文件访问：Android 11+ 打开系统设置页，更低版本弹运行时权限框。
-  /// 结果在回到 App 后用 [hasAllFilesAccess] 重新判定。
-  static Future<void> requestAllFilesAccess() async {
+  /// 去开启全部文件访问：Android 11+ 打开系统设置页；更低版本弹运行时权限框，
+  /// 已被永久拒绝（“不再询问”）时打开应用详情页。返回是否打开了权限框 / 设置页
+  /// （false：系统设置页都打不开，需提示用户手动开启）。授予结果在回到 App 后用
+  /// [hasAllFilesAccess] 重新判定。
+  static Future<bool> requestAllFilesAccess() async {
     try {
-      await _channel.invokeMethod<void>('requestAllFilesAccess');
+      return await _channel.invokeMethod<bool>('requestAllFilesAccess') ??
+          false;
     } on Exception {
-      // 忽略
+      return false;
     }
   }
 
@@ -208,7 +211,7 @@ class PlatformService {
 
   // ---- 手机文件夹同步 P3：后台调度（08 §9.7） ----
 
-  /// 当前网络：有无 Wi-Fi / 有线、是否不计费；失败（非 Android）为 null。
+  /// 当前网络：有无网络、有无 Wi-Fi / 有线、是否不计费；失败（非 Android）为 null。
   static Future<NetState?> networkState() async {
     try {
       final m = await _channel.invokeMapMethod<String, Object?>('networkState');
@@ -216,6 +219,7 @@ class PlatformService {
       return NetState(
         wifi: m['wifi'] == true,
         unmetered: m['unmetered'] == true,
+        connected: m['connected'] != false,
       );
     } on Exception {
       return null;
@@ -231,21 +235,27 @@ class PlatformService {
     }
   }
 
-  /// 原生侧记录的播放状态（后台引擎启动时读取）。
+  /// 原生侧记录的播放状态（后台引擎启动时及每 [playbackHeartbeat] 读取）：原生返回
+  /// 标志与距上次置真 / 心跳的毫秒数，超过 [playbackStaleAfter] 视为未播放（[playbackFresh]）。
   static Future<bool> isPlaybackActive() async {
     try {
-      return await _channel.invokeMethod<bool>('isPlaybackActive') ?? false;
+      final m = await _channel.invokeMapMethod<String, Object?>(
+        'isPlaybackActive',
+      );
+      final age = m?['ageMs'];
+      return playbackFresh(
+        playing: m?['playing'] == true,
+        age: Duration(milliseconds: age is int ? age : 1 << 40),
+      );
     } on Exception {
       return false;
     }
   }
 
-  /// 排 WorkManager 周期任务（≥ 15 分钟，`UPDATE` 策略）；[unmetered] 为真时要求不计费网络。
-  static Future<void> scheduleSync({required bool unmetered}) async {
+  /// 排 WorkManager 周期任务（≥ 15 分钟，`UPDATE` 策略，无网络约束，08 §9.7）。
+  static Future<void> scheduleSync() async {
     try {
-      await _channel.invokeMethod<void>('scheduleSync', {
-        'unmetered': unmetered,
-      });
+      await _channel.invokeMethod<void>('scheduleSync');
     } on Exception {
       // 忽略：非 Android
     }

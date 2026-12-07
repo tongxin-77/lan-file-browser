@@ -22,9 +22,16 @@ import 'sync_policy.dart';
 /// App 退到后台 → 全部安全停止（会话保留），之后由 WorkManager 周期任务接手；
 /// 播放视频时不触发，播放结束立即触发一次。
 class SyncForeground {
-  SyncForeground({this.poll = const Duration(seconds: 60)});
+  SyncForeground({
+    this.poll = const Duration(seconds: 60),
+    Future<SyncDb> Function()? openDb,
+    Future<bool> Function()? hasAccess,
+  }) : _openDb = openDb ?? SyncDb.shared,
+       _hasAccess = hasAccess ?? PlatformService.hasAllFilesAccess;
 
   final Duration poll;
+  final Future<SyncDb> Function() _openDb;
+  final Future<bool> Function() _hasAccess;
   SyncController? _ctl;
   String? _serverId;
   Timer? _timer;
@@ -37,14 +44,14 @@ class SyncForeground {
   /// 连接到 [server] 后调用；重复调用会先 [detach]。
   Future<void> attach(SavedServer server, LfbClient client) async {
     detach();
-    final db = await SyncDb.shared();
+    final db = await _openDb();
     _serverId = server.serverId;
     _ctl = SyncController(
       db: db,
       engine: SyncEngine(
         db: db,
         client: client,
-        hasAccess: PlatformService.hasAllFilesAccess,
+        hasAccess: _hasAccess,
         onBreaker: notifySyncBreaker,
         onDeleted: PlatformService.scanMedia,
       ),
@@ -53,9 +60,17 @@ class SyncForeground {
     );
     _life = AppLifecycleListener(onHide: _onHide, onShow: _onShow);
     playbackActive.addListener(_onPlayback);
-    _visible = true;
-    _restart();
+    // 可能在 App 不可见时被调用（启动页自动重试连上）：监听器不会为已隐藏的 App 补发
+    // onHide，因此按当前状态初始化；不可见时等 onShow 再启动
+    _visible = appVisible(WidgetsBinding.instance.lifecycleState);
+    if (_visible) _restart();
   }
+
+  /// App 是否可见：resumed / inactive，或尚未收到任何生命周期事件（启动中）。
+  static bool appVisible(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
 
   /// 断开（回连接页）：安全停止全部。
   void detach() {
@@ -100,20 +115,18 @@ class SyncForeground {
   Future<void> tick() async {
     final ctl = _ctl;
     if (ctl == null || !_visible || playbackActive.value) return;
-    if (!await PlatformService.hasAllFilesAccess()) return;
+    if (!await _hasAccess()) return;
     final List<SyncTask> tasks;
     try {
       tasks = await ctl.db.tasks();
     } on Object {
       return;
     }
-    for (final t in tasks) {
-      if (_ctl != ctl) return;
-      final r = ctl.run(t.id);
-      if (t.serverId != _serverId || t.paused || r.running || r.refreshing) {
-        continue;
-      }
-      unawaited(ctl.start(t.id, auto: true)); // 用户停止的任务跳过
-    }
+    if (_ctl != ctl) return;
+    // 用户停止的任务跳过（start auto）
+    ctl.autoStartAll([
+      for (final t in tasks)
+        if (t.serverId == _serverId) t,
+    ]);
   }
 }

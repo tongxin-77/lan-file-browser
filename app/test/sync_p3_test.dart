@@ -313,16 +313,16 @@ void main() {
       expect(off.wifiOnly, isFalse);
     });
 
-    test('后台调度约束：全部任务仅 Wi-Fi → 不计费网络；有任务允许移动数据 → 任意网络；无任务 → 取消', () async {
-      expect(scheduleFor(const []), isNull);
+    test('后台调度：有未暂停任务才排（无网络约束，仅 Wi-Fi 由执行时判定）；无任务 → 取消', () async {
+      expect(scheduleFor(const []), isFalse);
       final a = await addTask();
-      expect(scheduleFor([a])?.unmetered, isTrue);
+      expect(scheduleFor([a]), isTrue);
       final b = await addTask(wifiOnly: false, name: 'B');
-      expect(scheduleFor([a, b])?.unmetered, isFalse);
+      expect(scheduleFor([a, b]), isTrue);
       await db.setPaused(b.id, true, '已暂停');
-      expect(scheduleFor(await db.tasks())?.unmetered, isTrue);
+      expect(scheduleFor(await db.tasks()), isTrue);
       await db.setPaused(a.id, true, '已暂停');
-      expect(scheduleFor(await db.tasks()), isNull);
+      expect(scheduleFor(await db.tasks()), isFalse);
     });
 
     test('前台手动同步也遵守：不在 Wi-Fi → 不运行，显示原因', () async {

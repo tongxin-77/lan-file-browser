@@ -41,7 +41,8 @@ abstract final class BackgroundMeta {
 ///   电脑不符（`reconnect` 校验 serverId）→ 跳过该电脑，下次再试；
 /// - 每个任务先取租约（与前台互斥），扫描后有待传文件时请求升级为前台服务；
 /// - [stop]（系统停止 Worker、前台服务超时、通知上点“停止”）、租约丢失、播放视频、
-///   未升级时超过 [plainLimit] → 在块之间安全停止，`uploading` 与服务端会话保留，下次续传；
+///   运行中任务被暂停 / 不再满足“仅 Wi-Fi”（[TaskWatch]）、未升级时超过 [plainLimit]
+///   → 在块之间安全停止，`uploading` 与服务端会话保留，下次续传；
 /// - 删除模式（P4）的删除阶段在上传之后、持租约执行（`sync_delete.dart`）；本文件不含删除调用。
 class BackgroundSync {
   BackgroundSync({
@@ -63,6 +64,8 @@ class BackgroundSync {
     this.progressEvery = const Duration(seconds: 2),
     this.leaseTtl = LeaseHolder.defaultTtl,
     this.heartbeat = const Duration(seconds: 30),
+    this.promoteTimeout = const Duration(seconds: 10),
+    this.recheckEvery = const Duration(seconds: 5),
   }) : playback = playback ?? ValueNotifier(false),
        clock = clock ?? DateTime.now;
 
@@ -91,6 +94,12 @@ class BackgroundSync {
   final Duration leaseTtl;
   final Duration heartbeat;
 
+  /// 等原生回复 promote 的上限；超时视为未升级。
+  final Duration promoteTimeout;
+
+  /// 运行中重读任务“暂停 / 仅 Wi-Fi”并复核网络的间隔（[TaskWatch]）。
+  final Duration recheckEvery;
+
   final String owner = newLeaseOwner('bg');
   bool _stop = false;
   bool _promoted = false;
@@ -98,6 +107,7 @@ class BackgroundSync {
   late DateTime _started;
   String _phase = '准备中';
   final _wake = <Completer<void>>[];
+  Timer? _ticker;
 
   /// 是否已升级为前台服务。
   bool get promoted => _promoted;
@@ -110,6 +120,9 @@ class BackgroundSync {
   /// 请求安全停止（当前块传完后停，会话保留）。
   void stop() {
     _stop = true;
+    // 停止后不再上报进度：原生收到 progress 会重新发出常驻通知（残留“正在同步”）
+    _ticker?.cancel();
+    _ticker = null;
     for (final c in _wake) {
       if (!c.isCompleted) c.complete();
     }
@@ -146,6 +159,8 @@ class BackgroundSync {
       return '未授予“所有文件访问权限”';
     }
     final net = await network?.call();
+    // 周期任务无网络约束（08 §9.7）：完全没有网络时直接结束，不连电脑
+    if (net != null && !net.connected) return '没有网络连接，下次再试';
     final creds = {for (final c in await loadServers()) c.$1.serverId: c};
     final byServer = <String, List<SyncTask>>{};
     for (final t in tasks) {
@@ -153,7 +168,9 @@ class BackgroundSync {
     }
     final notes = <String>[];
     var uploaded = 0, deleted = 0;
-    final ticker = Timer.periodic(progressEvery, (_) => _report(tasks));
+    if (!_stop) {
+      _ticker = Timer.periodic(progressEvery, (_) => _report(tasks));
+    }
     try {
       for (final MapEntry(key: serverId, value: list) in byServer.entries) {
         if (_halt) break;
@@ -205,7 +222,8 @@ class BackgroundSync {
         }
       }
     } finally {
-      ticker.cancel();
+      _ticker?.cancel();
+      _ticker = null;
     }
     if (_stop) notes.add('已停止，下次继续');
     if (_overTime) notes.add('后台时间用完，下次继续');
@@ -237,6 +255,8 @@ class BackgroundSync {
       );
     }
     var uploaded = 0, deleted = 0;
+    // 运行中用户在 App 里暂停、打开“仅 Wi-Fi”或 Wi-Fi 断开 → 块之间停下
+    final watch = TaskWatch(db, task.id, network: network, every: recheckEvery);
     try {
       while (!_halt) {
         final current = await db.task(task.id);
@@ -244,7 +264,8 @@ class BackgroundSync {
         final res = await engine.run(
           current,
           lease: lease,
-          shouldStop: () => _halt || lease.lost || playback.value,
+          shouldStop: () =>
+              _halt || lease.lost || playback.value || watch.blocked,
           onProgress: (text, _) => _phase = text,
           afterScan: (_) => _maybePromote(task.id),
         );
@@ -255,6 +276,14 @@ class BackgroundSync {
             uploaded: uploaded,
             deleted: deleted,
             note: '前台接管了同步',
+            all: false,
+          );
+        }
+        if (watch.reason case final why?) {
+          return (
+            uploaded: uploaded,
+            deleted: deleted,
+            note: '${task.folderName}：$why',
             all: false,
           );
         }
@@ -278,6 +307,7 @@ class BackgroundSync {
         break;
       }
     } finally {
+      watch.cancel();
       await lease.release();
     }
     return (uploaded: uploaded, deleted: deleted, note: null, all: false);
@@ -290,14 +320,22 @@ class BackgroundSync {
     if (left.files == 0) return;
     _promoteTried = true;
     try {
-      _promoted = await host.promote();
+      // 原生回复可能永远不来（Worker 已取消等）：超时视为未升级，按普通 Worker 时限运行
+      _promoted = await host.promote().timeout(promoteTimeout);
     } on Object {
       _promoted = false;
     }
   }
 
-  /// 等播放结束；被停止或等待超过 [maxPauseWait] 返回 false。
+  /// 等播放结束；被停止或等待超过上限返回 false。上限为 [maxPauseWait]，未升级为前台
+  /// 服务时不超过普通 Worker 时限的剩余时间（[plainLimit]）。
   Future<bool> _waitPlaybackEnd() async {
+    var wait = maxPauseWait;
+    if (!_promoted) {
+      final left = plainLimit - clock().difference(_started);
+      if (left < wait) wait = left;
+    }
+    if (wait <= Duration.zero) return false;
     _phase = playbackPausedText;
     final c = Completer<void>();
     void onChange() {
@@ -306,7 +344,7 @@ class BackgroundSync {
 
     playback.addListener(onChange);
     _wake.add(c);
-    final t = Timer(maxPauseWait, () {
+    final t = Timer(wait, () {
       if (!c.isCompleted) c.complete();
     });
     try {
@@ -320,9 +358,10 @@ class BackgroundSync {
   }
 
   Future<void> _report(List<SyncTask> tasks) async {
-    if (!_promoted) return;
+    if (!_promoted || _stop) return;
     try {
       final left = await db.remaining(tasks.map((t) => t.id));
+      if (_stop) return; // 查询期间被停止
       host.progress(_phase, files: left.files, bytes: left.bytes);
     } on Object {
       // 进度只是展示
@@ -335,11 +374,10 @@ class BackgroundSync {
 Future<void> refreshSyncSchedule([SyncDb? db]) async {
   try {
     final d = db ?? await SyncDb.shared();
-    final s = scheduleFor(await d.tasks());
-    if (s == null) {
-      await PlatformService.cancelSync();
+    if (scheduleFor(await d.tasks())) {
+      await PlatformService.scheduleSync();
     } else {
-      await PlatformService.scheduleSync(unmetered: s.unmetered);
+      await PlatformService.cancelSync();
     }
   } on Object {
     // 调度失败不影响前台使用
@@ -395,6 +433,10 @@ Future<void> backgroundSyncMain() async {
     }
     return null;
   });
+  // 原生播放标志带心跳：定时重读，过期（播放页没能清除的残留）视为未播放（08 §9.7）
+  final playbackPoll = Timer.periodic(playbackHeartbeat, (_) async {
+    playing.value = await PlatformService.isPlaybackActive();
+  });
   try {
     playing.value = await PlatformService.isPlaybackActive();
     final db = await SyncDb.open(background: true); // 不 close：原生连接与前台共用
@@ -427,6 +469,7 @@ Future<void> backgroundSyncMain() async {
   } on Object {
     // 结果已尽量写入 sync_meta；这里只保证回调 finished
   } finally {
+    playbackPoll.cancel();
     try {
       await channel.invokeMethod<void>('finished');
     } on Object {

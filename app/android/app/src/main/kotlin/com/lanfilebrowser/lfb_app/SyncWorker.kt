@@ -10,6 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -55,7 +58,13 @@ class SyncWorker(context: Context, params: WorkerParameters) :
     private var engine: FlutterEngine? = null
     private var channel: MethodChannel? = null
     private val finished = CompletableDeferred<Unit>()
+
+    // promoted 在 Worker 协程中写、主线程读；stopping 置真后不再更新常驻通知
+    @Volatile
     private var promoted = false
+
+    @Volatile
+    private var stopping = false
     private var wifiLock: WifiManager.WifiLock? = null
 
     override suspend fun doWork(): Result {
@@ -82,6 +91,11 @@ class SyncWorker(context: Context, params: WorkerParameters) :
                 channel = null
                 engine?.destroy()
                 engine = null
+                // 后台引擎自动发现时持有的 MulticastLock（只释放本 Worker 的那份，docs/01 2.2）
+                PlatformCommon.releaseMulticastLock(this@SyncWorker)
+                // 停止前最后一次 progress 可能重新发出了 ongoing 通知：结束时一定撤掉
+                promoted = false
+                cancelNotification()
             }
             releaseWifiLock()
         }
@@ -95,25 +109,36 @@ class SyncWorker(context: Context, params: WorkerParameters) :
         val e = FlutterEngine(ctx) // 自动注册插件（sqflite、shared_preferences、secure storage 等）
         MethodChannel(e.dartExecutor.binaryMessenger, "com.lanfilebrowser/platform")
             .setMethodCallHandler { call, result ->
-                if (!PlatformCommon.handle(ctx, call, result)) result.notImplemented()
+                if (!PlatformCommon.handle(ctx, call, result, owner = this)) {
+                    result.notImplemented()
+                }
             }
         channel = MethodChannel(e.dartExecutor.binaryMessenger, CHANNEL).apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "promote" -> scope.launch {
-                        val ok = try {
-                            setForeground(foregroundInfo(buildNotification("准备上传", null, null)))
-                            true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            false // 后台不允许启动前台服务：降级为普通 Worker
+                    "promote" -> {
+                        var ok = false
+                        scope.launch {
+                            try {
+                                setForeground(
+                                    foregroundInfo(buildNotification("准备上传", null, null))
+                                )
+                                ok = !stopping
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                // 后台不允许启动前台服务：降级为普通 Worker
+                            }
+                            promoted = ok
+                        }.invokeOnCompletion { cause ->
+                            // 任何结束方式都回复：Worker 已取消时协程体根本不执行、执行中被取消
+                            // 抛 CancellationException，否则 Dart 的 await promote() 会一直挂起
+                            val reply = ok && cause == null
+                            Handler(Looper.getMainLooper()).post { result.success(reply) }
                         }
-                        promoted = ok
-                        withContext(Dispatchers.Main) { result.success(ok) }
                     }
                     "progress" -> {
-                        if (promoted) {
+                        if (promoted && !stopping) {
                             notify(
                                 buildNotification(
                                     call.argument<String>("text") ?: "",
@@ -138,8 +163,10 @@ class SyncWorker(context: Context, params: WorkerParameters) :
         )
     }
 
-    /** 请 Dart 在块之间安全停止（主线程调用）。 */
+    /** 请 Dart 在块之间安全停止（主线程调用）；之后不再更新常驻通知。 */
     fun requestStop() {
+        stopping = true
+        promoted = false
         channel?.invokeMethod("stop", null)
     }
 
@@ -154,6 +181,14 @@ class SyncWorker(context: Context, params: WorkerParameters) :
         } else {
             ForegroundInfo(NOTIFICATION_ID, n)
         }
+
+    private fun cancelNotification() {
+        try {
+            applicationContext.getSystemService(NotificationManager::class.java)
+                ?.cancel(NOTIFICATION_ID)
+        } catch (ignored: Exception) {
+        }
+    }
 
     private fun notify(n: Notification) {
         try {
@@ -249,19 +284,33 @@ class SyncWorker(context: Context, params: WorkerParameters) :
     }
 }
 
-/** 前台引擎（播放页）与后台同步 Worker 之间的进程内状态。只在主线程读写。 */
+/**
+ * 前台引擎（播放页）与后台同步 Worker 之间的进程内状态。只在主线程读写。
+ * 播放标志带心跳（docs/08-sync.md 9.7）：播放页每分钟重新置真一次，[playbackState] 带上
+ * 距上次置真的时间，Dart 侧超过 3 分钟视为未播放（页面没能清除的进程内残留）。
+ */
 object SyncBridge {
     @Volatile
     var playing = false
         private set
 
     @Volatile
+    private var beatAt = 0L
+
+    @Volatile
     var worker: SyncWorker? = null
 
     fun setPlaying(value: Boolean) {
+        val changed = playing != value
         playing = value
-        worker?.onPlayback(value)
+        if (value) beatAt = SystemClock.elapsedRealtime()
+        if (changed) worker?.onPlayback(value)
     }
+
+    fun playbackState(): Map<String, Any> = mapOf(
+        "playing" to playing,
+        "ageMs" to SystemClock.elapsedRealtime() - beatAt,
+    )
 }
 
 /** 通知上的“停止”：只停止本次运行（不取消周期任务，下个周期照常）。 */
@@ -275,9 +324,11 @@ class SyncStopReceiver : BroadcastReceiver() {
 object SyncScheduler {
     private const val WORK = "lfb_sync"
 
-    fun schedule(ctx: Context, unmetered: Boolean) {
+    // 不设网络约束：CONNECTED / UNMETERED 在 API 28+ 经 JobScheduler 要求网络已验证（能上外网），
+    // 局域网无外网 / 门户未认证时 Worker 永不执行。有无网络、“仅 Wi-Fi”由 Dart 按任务判定。
+    fun schedule(ctx: Context) {
         val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
             .build()
         val request = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
             .setConstraints(constraints)

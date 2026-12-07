@@ -82,10 +82,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     // 手机文件夹同步：全部文件访问（docs/08-sync.md 9.1）
-                    "requestAllFilesAccess" -> {
-                        requestAllFilesAccess()
-                        result.success(null)
-                    }
+                    "requestAllFilesAccess" -> result.success(requestAllFilesAccess())
                     "storageRoots" -> result.success(storageRoots())
                     // 后台同步：通知权限、电池优化、应用设置（docs/08-sync.md 9.1、9.7）
                     "requestNotifications" -> {
@@ -156,44 +153,49 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun openSettings(intent: Intent) {
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            try {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:$packageName"),
-                    )
-                )
-            } catch (ignored: Exception) {
-            }
-        }
+    // 打开 [intent]，失败退到本 App 的应用详情页；都打不开返回 false
+    private fun openSettings(intent: Intent): Boolean =
+        tryStart(intent) || tryStart(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+
+    private fun tryStart(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (e: Exception) {
+        false
     }
 
-    // Android 11+ 跳系统设置手动开启；更低版本请求存储运行时权限（结果由 Dart 回到前台后重新判定）
-    private fun requestAllFilesAccess() {
+    // 返回是否打开了权限框 / 设置页（false 时 Dart 提示手动开启；授予结果由 Dart 回到前台后重新判定）。
+    // Android 11+ 跳“所有文件访问”设置页（本 App → 列表页 → 应用详情页依次兜底）；
+    // 更低版本请求存储运行时权限，用户选过“不再询问”后系统不再弹框、静默拒绝：
+    // 请求过且 shouldShowRequestPermissionRationale 为 false → 打开应用详情页
+    private fun requestAllFilesAccess(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:$packageName"),
-                    )
+            return tryStart(
+                Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName"),
                 )
-            } catch (e: Exception) {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            requestPermissions(
-                arrayOf(
-                    Manifest.permission.READ_EXTERNAL_STORAGE,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                ),
-                REQUEST_STORAGE,
+            ) || openSettings(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+        }
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_STORAGE_ASKED, false) &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.READ_EXTERNAL_STORAGE)
+        ) {
+            return openSettings(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
             )
         }
+        prefs.edit().putBoolean(KEY_STORAGE_ASKED, true).apply()
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ),
+            REQUEST_STORAGE,
+        )
+        return true
     }
 
     // 内部存储 + 可移除存储（SD 卡）的根目录；Android/data 等应用私有目录不在其中
@@ -280,10 +282,16 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val REQUEST_STORAGE = 4201
         private const val REQUEST_NOTIFICATIONS = 4202
+        private const val PREFS = "lfb_native"
+        private const val KEY_STORAGE_ASKED = "storage_permission_asked"
     }
 
     override fun onDestroy() {
         releaseWifiLock()
+        // 进程级状态不随 Activity 销毁复位：播放页来不及 dispose 时清掉播放标志（docs/08-sync.md 9.7），
+        // 释放本 Activity 持有的 MulticastLock（后台 Worker 仍在用时不真正释放）
+        SyncBridge.setPlaying(false)
+        PlatformCommon.releaseMulticastLock(this)
         super.onDestroy()
     }
 }

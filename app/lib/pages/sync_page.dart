@@ -26,6 +26,8 @@ class SyncPage extends StatefulWidget {
     this.checkAccess = PlatformService.hasAllFilesAccess,
     this.notificationsAllowed = PlatformService.notificationsAllowed,
     this.batteryUnrestricted = PlatformService.isIgnoringBatteryOptimizations,
+    this.storageInfo = PlatformService.storageInfo,
+    this.requestAccess = PlatformService.requestAllFilesAccess,
   });
 
   final SavedServer server;
@@ -41,6 +43,12 @@ class SyncPage extends StatefulWidget {
   final Future<bool> Function() notificationsAllowed;
   final Future<bool> Function() batteryUnrestricted;
 
+  /// 系统 API 级别（引导文字按版本区分）。
+  final Future<StorageInfo?> Function() storageInfo;
+
+  /// “去开启”：返回 false 表示权限框与设置页都没能打开。
+  final Future<bool> Function() requestAccess;
+
   @override
   State<SyncPage> createState() => _SyncPageState();
 }
@@ -52,6 +60,7 @@ class _SyncPageState extends State<SyncPage> {
   bool? _access;
   bool _notifications = true;
   bool _battery = true;
+  int? _sdk;
   String? _lastBackground;
   List<SyncTask> _tasks = const [];
   Map<int, SyncCounts> _counts = const {};
@@ -67,6 +76,10 @@ class _SyncPageState extends State<SyncPage> {
       onResume: _checkAccess,
     );
     _init();
+    // 系统版本只影响引导文字，不挡住权限判定
+    widget.storageInfo().then((i) {
+      if (mounted) setState(() => _sdk = i?.sdk);
+    });
   }
 
   Future<void> _init() async {
@@ -172,6 +185,16 @@ class _SyncPageState extends State<SyncPage> {
   void _toast(String text) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
 
+  /// “去开启”：权限框与设置页都打不开时提示手动开启（08 §9.1）。
+  Future<void> _openAccess() async {
+    if (await widget.requestAccess() || !mounted) return;
+    final sdk = _sdk;
+    _toast(
+      '无法打开系统设置，请在系统“设置 → 应用 → LAN File Browser”中手动开启'
+      '${sdk != null && sdk < 30 ? '“存储”权限' : '“所有文件访问权限”'}',
+    );
+  }
+
   Future<void> _add() async {
     final created = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
@@ -237,7 +260,7 @@ class _SyncPageState extends State<SyncPage> {
       body: _ctl == null || access == null
           ? const Center(child: CircularProgressIndicator())
           : !access
-          ? _AccessGuide(onOpen: PlatformService.requestAllFilesAccess)
+          ? _AccessGuide(sdk: _sdk, onOpen: _openAccess)
           : ListView(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
               children: [
@@ -512,31 +535,34 @@ class _Notice extends StatelessWidget {
   );
 }
 
-/// 未授予全部文件访问时的引导（08 §9.1）。
+/// 未授予全部文件访问时的引导（08 §9.1）：文字按系统版本（[sdk]，null 未知）区分。
 class _AccessGuide extends StatelessWidget {
-  const _AccessGuide({required this.onOpen});
+  const _AccessGuide({required this.sdk, required this.onOpen});
 
+  final int? sdk;
   final VoidCallback onOpen;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.all(24),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Text('需要“所有文件访问权限”', style: TextStyle(fontSize: 18)),
-        const SizedBox(height: 12),
-        const Text(
-          '同步要读取你选择的手机文件夹（如相机、下载）。请在系统设置里为 LAN File Browser '
-          '打开“允许访问所有文件”，然后返回这里。\n\n默认只读取并上传文件；只有你为某个文件夹选择'
-          '“确认后删除”时，才会在确认电脑上已完整保存后删除手机上的文件。',
-          style: TextStyle(color: NightColors.ash, height: 1.6),
-        ),
-        const SizedBox(height: 24),
-        FilledButton(onPressed: onOpen, child: const Text('去开启')),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final guide = allFilesAccessGuide(sdk);
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(guide.title, style: const TextStyle(fontSize: 18)),
+          const SizedBox(height: 12),
+          Text(
+            '${guide.body}\n\n默认只读取并上传文件；只有你为某个文件夹选择'
+            '“确认后删除”时，才会在确认电脑上已完整保存后删除手机上的文件。',
+            style: const TextStyle(color: NightColors.ash, height: 1.6),
+          ),
+          const SizedBox(height: 24),
+          FilledButton(onPressed: onOpen, child: const Text('去开启')),
+        ],
+      ),
+    );
+  }
 }
 
 /// 恢复删除前的确认（08 §9.6）：展示受影响（等待删除中）的文件。

@@ -25,19 +25,30 @@ import java.net.Inet4Address
  * 后台同步引擎（SyncWorker，docs/08-sync.md 9.7）共用。
  */
 object PlatformCommon {
+    // 进程内只有一把（不计引用的）MulticastLock，按持有者（UI 的 Activity、后台的 SyncWorker）
+    // 记账：全部持有者都释放后才真正释放，先结束的一方不会释放另一方仍在用的锁。只在主线程读写。
     private var multicastLock: WifiManager.MulticastLock? = null
+    private val multicastOwners = mutableSetOf<Any>()
 
-    /** 处理 [call]；不认识的方法返回 false（由调用方决定 notImplemented）。 */
-    fun handle(context: Context, call: MethodCall, result: MethodChannel.Result): Boolean {
+    /**
+     * 处理 [call]；不认识的方法返回 false（由调用方决定 notImplemented）。
+     * [owner] 为调用方（MulticastLock 按它记账；结束时须 [releaseMulticastLock]）。
+     */
+    fun handle(
+        context: Context,
+        call: MethodCall,
+        result: MethodChannel.Result,
+        owner: Any = context,
+    ): Boolean {
         val ctx = context.applicationContext
         when (call.method) {
             // 局域网自动发现（docs/01-connection.md 2.2）
             "acquireMulticastLock" -> {
-                acquireMulticastLock(ctx)
+                acquireMulticastLock(ctx, owner)
                 result.success(null)
             }
             "releaseMulticastLock" -> {
-                releaseMulticastLock()
+                releaseMulticastLock(owner)
                 result.success(null)
             }
             "wifiAddress" -> result.success(wifiAddress(ctx))
@@ -61,9 +72,9 @@ object PlatformCommon {
                 SyncBridge.setPlaying(call.arguments == true)
                 result.success(null)
             }
-            "isPlaybackActive" -> result.success(SyncBridge.playing)
+            "isPlaybackActive" -> result.success(SyncBridge.playbackState())
             "scheduleSync" -> {
-                SyncScheduler.schedule(ctx, call.argument<Boolean>("unmetered") ?: true)
+                SyncScheduler.schedule(ctx)
                 result.success(null)
             }
             "cancelSync" -> {
@@ -128,7 +139,8 @@ object PlatformCommon {
         }
     }
 
-    private fun acquireMulticastLock(ctx: Context) {
+    private fun acquireMulticastLock(ctx: Context, owner: Any) {
+        multicastOwners.add(owner)
         if (multicastLock?.isHeld == true) return
         try {
             val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -140,8 +152,13 @@ object PlatformCommon {
         }
     }
 
-    private fun releaseMulticastLock() {
-        multicastLock?.let { if (it.isHeld) it.release() }
+    /** 释放 [owner] 持有的部分（Activity 销毁、Worker 结束时也调用）；没有持有者时才真正释放。 */
+    fun releaseMulticastLock(owner: Any) {
+        if (!multicastOwners.remove(owner) || multicastOwners.isNotEmpty()) return
+        try {
+            multicastLock?.let { if (it.isHeld) it.release() }
+        } catch (ignored: Exception) {
+        }
         multicastLock = null
     }
 
@@ -163,21 +180,24 @@ object PlatformCommon {
 
     /**
      * 同步“仅 Wi-Fi”判定（docs/08-sync.md 9.1）：wifi = 有非 VPN 的 Wi-Fi / 有线网络；
-     * unmetered = 其中有不按流量计费的（手机热点等计费 Wi-Fi 不算，与 WorkManager UNMETERED 一致）。
+     * unmetered = 其中有不按流量计费的（手机热点等计费 Wi-Fi 不算，与 WorkManager UNMETERED 一致）；
+     * connected = 有任何非 VPN 网络（不要求已验证 / 能上外网，docs/08-sync.md 9.7）。
      */
     private fun networkState(ctx: Context): Map<String, Boolean> {
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
-            ?: return mapOf("wifi" to false, "unmetered" to false)
+            ?: return mapOf("wifi" to false, "unmetered" to false, "connected" to false)
         var wifi = false
         var unmetered = false
+        var connected = false
         @Suppress("DEPRECATION")
         for (n in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) connected = true
             if (!isLan(caps)) continue
             wifi = true
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) unmetered = true
         }
-        return mapOf("wifi" to wifi, "unmetered" to unmetered)
+        return mapOf("wifi" to wifi, "unmetered" to unmetered, "connected" to connected)
     }
 
     private fun isLan(caps: NetworkCapabilities): Boolean =

@@ -16,7 +16,8 @@ import '../services/orientation.dart';
 import '../services/platform.dart';
 import '../services/player_gestures.dart';
 import '../services/playback.dart';
-import '../services/sync_policy.dart' show playbackActive;
+import '../services/sync_policy.dart'
+    show playbackActive, playbackFlagOnLifecycle, playbackHeartbeat;
 import '../theme.dart';
 import '../widgets/file_tile.dart';
 import '../widgets/player_bottom_bar.dart';
@@ -100,6 +101,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   late final _reporter = ProgressReporter(_sendProgress);
   final _upNext = UpNextCountdown();
   Timer? _upNextTimer;
+  Timer? _playbackBeat;
   Future<PathItem?>? _nextLookup;
   bool _prefetched = false;
 
@@ -136,9 +138,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     WakelockPlus.enable();
     PlatformService.acquireWifiLock();
-    // 播放时暂停手机文件夹同步的上传（08 §9.7）：本引擎直接监听，后台引擎经原生转告
-    playbackActive.value = true;
-    PlatformService.setPlaybackActive(true);
+    // 播放时暂停手机文件夹同步的上传（08 §9.7）：本引擎直接监听，后台引擎经原生转告；
+    // 原生标志带心跳，进程内残留（页面没能清除）超时后后台视为未播放
+    _setPlaybackActive(true);
+    _playbackBeat = Timer.periodic(playbackHeartbeat, (_) {
+      if (playbackActive.value) PlatformService.setPlaybackActive(true);
+    });
 
     final s = _player.stream;
     _subs.addAll([
@@ -511,8 +516,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _onDisconnect();
   }
 
+  void _setPlaybackActive(bool on) {
+    playbackActive.value = on;
+    PlatformService.setPlaybackActive(on);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 退到后台播放器会暂停：清除播放标志，后台同步照常上传；回到前台再置回（08 §9.7）
+    if (playbackFlagOnLifecycle(state) case final on?) _setPlaybackActive(on);
     // 进入后台释放 WifiLock 并暂停；回到前台重新获取（05 §2.4）
     if (state == AppLifecycleState.paused) {
       PlatformService.releaseWifiLock();
@@ -535,8 +547,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _reporter.flush(_resumeAt, _duration); // 退出时上报
     WakelockPlus.disable();
     PlatformService.releaseWifiLock();
-    playbackActive.value = false; // 退出播放：恢复同步上传
-    PlatformService.setPlaybackActive(false);
+    _playbackBeat?.cancel();
+    _setPlaybackActive(false); // 退出播放：恢复同步上传
     PlatformService.setBrightness(-1); // 恢复跟随系统亮度
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);

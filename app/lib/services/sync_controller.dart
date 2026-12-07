@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'sync_db.dart';
@@ -35,6 +37,7 @@ class SyncController extends ChangeNotifier {
     String? owner,
     this.leaseTtl = LeaseHolder.defaultTtl,
     this.heartbeat = const Duration(seconds: 30),
+    this.recheckEvery = const Duration(seconds: 5),
     DateTime Function()? clock,
   }) : owner = owner ?? newLeaseOwner('ui'),
        clock = clock ?? DateTime.now;
@@ -52,6 +55,9 @@ class SyncController extends ChangeNotifier {
   final String owner;
   final Duration leaseTtl;
   final Duration heartbeat;
+
+  /// 运行中重读任务“暂停 / 仅 Wi-Fi”并复核网络的间隔（[TaskWatch]）。
+  final Duration recheckEvery;
 
   /// 租约计时用的时钟（测试注入）。
   final DateTime Function() clock;
@@ -98,6 +104,7 @@ class SyncController extends ChangeNotifier {
       ..fraction = null;
     _notify();
     LeaseHolder? lease;
+    TaskWatch? watch;
     bool playing() => playback?.value ?? false;
     try {
       final task = await db.task(taskId);
@@ -122,10 +129,17 @@ class SyncController extends ChangeNotifier {
       }
       final held = lease;
       if (_stop.contains(taskId)) return true;
+      final w = watch = TaskWatch(
+        db,
+        taskId,
+        network: network,
+        every: recheckEvery,
+      );
       final res = await engine.run(
         task,
         lease: held,
-        shouldStop: () => _stop.contains(taskId) || held.lost || playing(),
+        shouldStop: () =>
+            _stop.contains(taskId) || held.lost || playing() || w.blocked,
         onProgress: (text, f) {
           r
             ..phase = text
@@ -135,6 +149,8 @@ class SyncController extends ChangeNotifier {
       );
       if (held.lost) {
         r.message = '后台正在同步这个文件夹';
+      } else if (w.reason case final why?) {
+        r.message = why; // 运行中被暂停 / 不再满足“仅 Wi-Fi”
       } else if (playing()) {
         r.message = playbackPausedText;
       } else if (res.stop == SyncStop.all) {
@@ -153,6 +169,7 @@ class SyncController extends ChangeNotifier {
     } on Object catch (e) {
       r.message = '同步出错：$e';
     } finally {
+      watch?.cancel();
       await lease?.release();
       r
         ..running = false
@@ -162,6 +179,25 @@ class SyncController extends ChangeNotifier {
     }
     return true;
   }
+
+  /// 定时触发（[SyncForeground]）：对 [tasks] 中未暂停、未运行的任务各 [start]（`auto`），
+  /// 满 [maxRunning] 即止。按 id 轮转：从上次自动启动的任务之后开始，满额时没轮到的
+  /// 任务下次排在前面（否则第 3 个及以后的任务永远轮不到）。
+  void autoStartAll(Iterable<SyncTask> tasks) {
+    final list = [...tasks]..sort((a, b) => a.id.compareTo(b.id));
+    final last = _lastAuto;
+    final i = last == null ? -1 : list.indexWhere((t) => t.id > last);
+    final order = i <= 0 ? list : [...list.sublist(i), ...list.sublist(0, i)];
+    for (final t in order) {
+      final r = run(t.id);
+      if (t.paused || r.running || r.refreshing) continue;
+      if (runningCount >= maxRunning) break;
+      unawaited(start(t.id, auto: true));
+      if (r.running) _lastAuto = t.id; // start 在第一个 await 之前置 running
+    }
+  }
+
+  int? _lastAuto;
 
   /// 不能运行的原因（播放中 / 仅 Wi-Fi 不满足）；可运行返回 null。
   Future<String?> _blocked(SyncTask task) async {

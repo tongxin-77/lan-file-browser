@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
+
 import 'package:flutter/foundation.dart';
 
 import 'sync_db.dart';
@@ -5,10 +8,17 @@ import 'sync_db.dart';
 /// 手机当前网络（原生 `networkState`）：[wifi] 有非 VPN 的 Wi-Fi / 有线网络，
 /// [unmetered] 该网络不按流量计费（WorkManager `NetworkType.UNMETERED` 同义）。
 class NetState {
-  const NetState({required this.wifi, required this.unmetered});
+  const NetState({
+    required this.wifi,
+    required this.unmetered,
+    this.connected = true,
+  });
 
   final bool wifi;
   final bool unmetered;
+
+  /// 有任何（非 VPN）网络连接；不要求能上外网（局域网无外网 / 门户认证也算）。
+  final bool connected;
 }
 
 /// 取当前网络；null 表示无法判断（非 Android / 测试环境）。
@@ -23,17 +33,98 @@ String? wifiOnlyBlock(SyncTask task, NetState? net) {
   return null;
 }
 
-/// 后台周期任务的网络约束：全部（未暂停的）任务都是“仅 Wi-Fi”时要求不计费网络，
-/// 否则只要求有网络（各任务执行时再按 [wifiOnlyBlock] 判断）。没有任务返回 null（取消调度）。
-({bool unmetered})? scheduleFor(List<SyncTask> tasks) {
-  final active = tasks.where((t) => !t.paused).toList();
-  if (active.isEmpty) return null;
-  return (unmetered: active.every((t) => t.wifiOnly));
-}
+/// 是否需要后台周期任务：有未暂停的任务才排，否则取消。周期任务不设网络约束
+/// （`NetworkType.NOT_REQUIRED`，08 §9.7：WorkManager 的 CONNECTED / UNMETERED 在 API 28+
+/// 要求能上外网，局域网无外网时永不执行）；有无网络、“仅 Wi-Fi”由 Dart 执行时判定。
+bool scheduleFor(List<SyncTask> tasks) => tasks.any((t) => !t.paused);
 
 /// 本 App 播放页是否活跃（08 §9.7：播放时暂停上传）。播放页进入置真、退出置假；
 /// 同一引擎内的前台同步直接监听；后台引擎经原生 `SyncBridge` 收到同样的状态。
 final playbackActive = ValueNotifier<bool>(false);
+
+/// 播放页随 App 生命周期设置的播放标志（08 §9.7）：退到后台（hidden / paused / detached，
+/// 播放器已暂停）→ false；回到前台 → true；inactive（来电、下拉通知栏）不变 → null。
+bool? playbackFlagOnLifecycle(AppLifecycleState state) => switch (state) {
+  AppLifecycleState.resumed => true,
+  AppLifecycleState.inactive => null,
+  AppLifecycleState.hidden ||
+  AppLifecycleState.paused ||
+  AppLifecycleState.detached => false,
+};
+
+/// 播放页刷新原生播放标志的间隔；超过 [playbackStaleAfter] 未刷新视为已不在播放。
+const playbackHeartbeat = Duration(minutes: 1);
+const playbackStaleAfter = Duration(minutes: 3);
+
+/// 原生记录的播放标志是否有效：[age] 为距上次置真 / 心跳的时间。
+bool playbackFresh({required bool playing, required Duration age}) =>
+    playing && age < playbackStaleAfter;
+
+/// 未授予文件访问时的引导（08 §9.1）：按系统 API 级别 [sdk]（null 未知）给出标题与说明。
+({String title, String body}) allFilesAccessGuide(int? sdk) =>
+    sdk != null && sdk < 30
+    ? (
+        title: '需要“存储”权限',
+        body:
+            '同步要读取你选择的手机文件夹（如相机、下载）。点“去开启”后在弹出的权限框里允许'
+            'LAN File Browser 访问手机存储（照片、媒体和文件）。如果之前选过“拒绝且不再询问”，'
+            '会打开应用设置，请在“权限”里开启“存储”，然后返回这里。',
+      )
+    : (
+        title: '需要“所有文件访问权限”',
+        body:
+            '同步要读取你选择的手机文件夹（如相机、下载）。请在系统设置里为 LAN File Browser '
+            '打开“允许访问所有文件”，然后返回这里。',
+      );
+
+/// 运行中复核任务是否仍允许运行（08 §9.7）：每 [every] 重读任务的“暂停”“仅 Wi-Fi”，
+/// 仅 Wi-Fi 时重新判定网络（[network]）；不再允许 → [reason] 非空，执行者应在块之间
+/// 安全停止（会话保留，下次续传）。读取失败不拦截，下次再查。
+class TaskWatch {
+  TaskWatch(
+    this.db,
+    this.taskId, {
+    this.network,
+    Duration every = const Duration(seconds: 5),
+  }) {
+    _timer = Timer.periodic(every, (_) => check());
+  }
+
+  final SyncDb db;
+  final int taskId;
+  final NetworkProbe? network;
+  Timer? _timer;
+  bool _checking = false;
+
+  /// 不能继续运行的原因；可以继续为 null。
+  String? reason;
+
+  bool get blocked => reason != null;
+
+  Future<void> check() async {
+    if (_checking || reason != null) return;
+    _checking = true;
+    try {
+      final t = await db.task(taskId);
+      if (t == null) {
+        reason = '同步文件夹已移除';
+      } else if (t.paused) {
+        reason = t.pauseReason ?? '已暂停';
+      } else if (t.wifiOnly && network != null) {
+        reason = wifiOnlyBlock(t, await network!());
+      }
+    } on Object {
+      // 读取失败：下次再查
+    } finally {
+      _checking = false;
+    }
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+  }
+}
 
 /// 播放时暂停上传的提示。
 const playbackPausedText = '正在播放视频，上传已暂停';
