@@ -8,7 +8,7 @@ import 'package:http/http.dart' as http;
 import 'semver.dart';
 
 /// App 要求的最低电脑端版本（02 §5.3）：服务端接口发生本 App 依赖的新增/变更时提升。
-const minServerVersion = '0.0.0';
+const minServerVersion = '0.1.0-beta.5';
 
 /// App 直接从 GitHub 检查与下载更新（02 §5.2）。
 const githubRepo = 'tongxin-77/lan-file-browser';
