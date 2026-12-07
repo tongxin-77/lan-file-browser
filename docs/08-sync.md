@@ -708,7 +708,7 @@ App 测试位置：A2、A8–A12 在 `test/sync_test.dart`；P3 在 `test/sync_p
 | CLAUDE.md | ~~数据存储号段增加“500–599 同步”~~（已改）；文档索引已加 08 |
 | `server/internal/store/migrations.go` 注释 | ~~号段表增加 500–599~~（已改） |
 | 03-file-api.md | ~~§3 权限表 `upload` 行补“`/api/sync/*`”；§4.9 启动清理改为“只清理不在 `sync_uploads` 中的 `.lfb-upload-*`”并改用不覆盖改名；§7 错误码表加 6.7 的五个~~（已改） |
-| 04-vault.md | §7 隐藏范围补一行：同步接口对加密片库一律 `404` |
+| 04-vault.md | ~~§7 隐藏范围补一行：同步接口对加密片库一律 `404`~~（已改，并在 §6 注明例外） |
 | 01-connection.md | ~~§7.1 绑定 Wi-Fi 的位置改到 Application（9.7）~~（已改，P3） |
 | 管理页设计 v5 | 片库设置“同步来源”区块与空间提示 |
 | 07-notes.md | “后续实现须知”中的条目已更新为服务端 P1 进度；不覆盖改名在 FAT / exFAT、网络盘上的实测已补进 §1 |

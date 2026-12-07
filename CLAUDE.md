@@ -18,7 +18,7 @@ server/                     Go 服务端，module lfb/server
   configs/                  配置示例（尚为空）
   installer/                Inno Setup 脚本 lfb-server.iss、简体中文语言文件、图标 lfb.ico（02 §6）
 app/                        Flutter 工程 lfb_app（lib/ 下 api models pages widgets services；Android 原生代码在 android/app/src/main/kotlin）
-docs/                       设计文档 01–07
+docs/                       设计文档 01–08
 docs/desgin/                设计稿、图标、DECISIONS.md（目录名就是 desgin，保持原拼写，勿改名）
 .github/workflows/          release.yml（tag v* 发布）、ci.yml（main 分支检查）
 ```
@@ -104,5 +104,5 @@ flutter build apk --release --split-per-abi
 | `docs/05-playback.md` | 播放稳定性、不压缩、超时 |
 | `docs/06-organizer.md` | 整理库 |
 | `docs/07-notes.md` | 待验证测试、已接受风险、后续实现须知、构建环境 |
-| `docs/08-sync.md` | 手机文件夹单向后台同步到电脑（设计，未实现） |
+| `docs/08-sync.md` | 手机文件夹单向后台同步到电脑（服务端 P1、App P2–P4 已实现，管理页第 10 节未做） |
 | `docs/desgin/DECISIONS.md` | 已选定的设计稿与图标 |

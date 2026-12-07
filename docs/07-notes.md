@@ -71,7 +71,7 @@
 | ~~release.yml 的 APK 命名~~ | ~~Flutter 默认产物需改名为 `lfb-app-<abi>.apk`~~：release.yml 已改名（02 §3） |
 | App：FLAG_SECURE 范围 | 实现为“片库解锁期间整个窗口防截屏”（含解锁后首页、普通共享），比 04 §8 的“处于片库内”更严，避免首页片库名出现在最近任务缩略图 |
 | App：片库内容不落盘 | 本地缓存（缩略图磁盘缓存、最近播放等）写入前须用 `LfbClient.isVaultShare(shareId)` 判断并跳过；服务端图片统一经 `serverImageProvider`（片库不带磁盘缓存，有测试）；上锁时已清空 Flutter 图片内存缓存 |
-| App：minServerVersion | `lib/services/app_update.dart` 常量，初值 `0.0.0`；App 开始依赖新增服务端接口时提升 |
+| App：minServerVersion | `lib/services/app_update.dart` 常量，App 开始依赖新增服务端接口时提升；已提升到 `0.1.0-beta.5`（App 依赖 `/api/sync/*` 与配对返回 `deviceId`），发版若不用 `v0.1.0-beta.5` 这个 tag，须同步改成实际版本 |
 | 删除：正在播放判定 | 按“共享路径 + 请求路径”拼出的文件路径比较（大小写不敏感）；经不同链接 / 联接访问同一文件时比较不到，只能靠回收站前的占用检测（进行中的视频流句柄不共享删除，会被识别为 `IN_USE`）；仅有进度上报、无进行中流的“暂停超过 60 秒”不算正在播放 |
 | 继续观看移除记录 | 表 `continue_hidden` 不清理（每设备每目录一行，量小）；设备被吊销后残留无害 |
 | ~~照片缩略图方向~~ | ~~未处理 EXIF 旋转~~：缩略图 / 预览图已按 EXIF Orientation 转正（JPEG；PNG / WebP 内的 EXIF 方向仍忽略） |
