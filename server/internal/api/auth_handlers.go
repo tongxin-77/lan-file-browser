@@ -45,9 +45,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req struct{ Code, DeviceName, DeviceID string }
+	// fingerprint：可选的硬件指纹 sha256(ANDROID_ID:serverId)，旧版 App 不发（01 §3.4）
+	var req struct{ Code, DeviceName, DeviceID, Fingerprint string }
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil ||
-		req.DeviceID == "" || len(req.DeviceID) > 128 || len(req.DeviceName) > 128 {
+		req.DeviceID == "" || len(req.DeviceID) > 128 || len(req.DeviceName) > 128 ||
+		(req.Fingerprint != "" && !validSHA256(req.Fingerprint)) {
 		writeError(w, CodeBadPath, "参数非法")
 		return
 	}
@@ -55,7 +57,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		ip = r.RemoteAddr
 	}
-	tok, err := svc.Pair(req.Code, ip, req.DeviceID, req.DeviceName)
+	tok, id, err := svc.Pair(req.Code, ip, req.DeviceID, req.DeviceName, req.Fingerprint)
 	switch {
 	case errors.Is(err, auth.ErrLocked):
 		writeError(w, CodeLocked, "错误次数过多，请 5 分钟后重试或扫码配对")
@@ -65,10 +67,16 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		log.Printf("配对失败: %v", err)
 		writeError(w, CodeInternal, "服务端错误")
 	default:
-		log.Printf("设备已配对: %q (%q)", req.DeviceName, req.DeviceID) // %q 转义控制字符，防日志注入
+		// %q 转义控制字符，防日志注入；指纹不入日志
+		if id != req.DeviceID {
+			log.Printf("设备已配对: %q (%q)，已识别为同一台手机，沿用设备 %q", req.DeviceName, req.DeviceID, id)
+		} else {
+			log.Printf("设备已配对: %q (%q)", req.DeviceName, req.DeviceID)
+		}
 		cfg := s.Config.Get()
+		// deviceId：服务端实际使用的设备 ID，App 应保存并在之后配对这台电脑时上报
 		writeAuthJSON(w, http.StatusOK, map[string]string{
-			"token": tok, "serverId": cfg.ServerID, "name": cfg.Name,
+			"token": tok, "serverId": cfg.ServerID, "name": cfg.Name, "deviceId": id,
 		})
 	}
 }

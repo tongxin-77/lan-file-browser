@@ -140,9 +140,10 @@ flowchart TD
 
 ```
 POST /api/pair
-{ "code": "123456", "deviceName": "Pixel 8", "deviceId": "<App 生成的 UUID>" }
+{ "code": "123456", "deviceName": "Pixel 8", "deviceId": "<App 生成的 UUID>", "fingerprint": "<可选，见 3.4>" }
 
-200 → { "token": "<随机 32 字节, base64url>", "serverId": "...", "name": "..." }
+200 → { "token": "<随机 32 字节, base64url>", "serverId": "...", "name": "...", "deviceId": "<服务端实际使用的设备 ID>" }
+400 → 参数非法（缺 deviceId、超长、fingerprint 不是 64 位小写十六进制）
 401 → 配对码错误/过期      423 → 已锁定
 ```
 
@@ -152,11 +153,13 @@ POST /api/pair
 
 ```json
 [
-  { "deviceId": "…", "deviceName": "Pixel 8", "tokenHash": "sha256:…", "lastSeen": "2026-11-20T10:00:00+08:00" }
+  { "deviceId": "…", "deviceName": "Pixel 8", "tokenHash": "sha256:…", "createdAt": "…", "lastSeen": "2026-11-20T10:00:00+08:00", "fingerprint": "<可选>" }
 ]
 ```
 
-同一 `deviceId` 重新配对时覆盖旧记录（旧 token 失效）。本机网页可查看并吊销设备。
+`fingerprint` 为可选字段（旧文件、旧版 App 没有），旧文件照常加载；写入沿用原子写（临时文件 + rename，Windows 上 rename 拒绝访问时短暂重试）。
+
+同一设备（同 `deviceId`，或 3.4 的同指纹）重新配对时覆盖旧记录：每台设备只存一个 token 哈希，签发新 token 即作废该设备全部旧 token；名称更新为本次上报的名称，`createdAt` 更新为本次配对时间。本机网页可查看并吊销设备。
 
 ### 3.3 请求鉴权
 
@@ -168,6 +171,17 @@ POST /api/pair
 - 服务端对 token 做哈希后查表；无效返回 401（`UNAUTHORIZED`），`/api/ping` 带 token 时 `needPair=true`。App **只在这两种明确的“token 无效”**（且 ping 的 `id` 与保存的 `serverId` 一致）时清除该服务器 token，回连接页提示“这台电脑（<电脑名>）已将本机移除，请重新配对”；超时、不可达、VPN、电脑关机、5xx、id 不符等其他失败一律保留凭据（见第 6 节）。
 - App 用 `flutter_secure_storage` 保存 token（Android Keystore）。
 - 注意：`?t=` 会出现在 URL 中，服务端日志需脱敏该参数。
+
+### 3.4 设备身份与重装识别
+
+设备 ID 由 **App 生成**（首次运行的随机 UUID v4，存 SharedPreferences）；服务端的设备目录（08 §5.2）、同步记录与会话、观看进度、共享的“可见手机”都按设备 ID 区分。卸载重装（无 Google 备份恢复）后 App 会生成新 UUID，为在配对时认出同一台手机，App 额外上报硬件指纹：
+
+- **指纹** = `sha256(ANDROID_ID + ":" + serverId)` 的 64 位小写十六进制。`ANDROID_ID` 取 `Settings.Secure.ANDROID_ID`（MethodChannel `androidId`，`PlatformCommon.kt`）：Android 8+ 按“APK 签名密钥 + 用户 + 设备”生成，卸载重装不变；绑定 `serverId` 使不同电脑看到的指纹互不相同、无法关联。取不到、为空或为已知无效值（如 `9774d56d682e549c`）时**不上报**，按新设备处理。`serverId` 取自二维码或配对前的 `/api/ping`。
+- **服务端**（`auth.Store.AddDevice`，加锁串行）：指纹非空且与某条记录相同 → **沿用该记录的设备 ID**（指纹优先于上报的 `deviceId`）；否则若上报的 `deviceId` 已存在、该记录有指纹、本次也上报了指纹且两者不同（典型：Google 备份恢复到另一台手机，deviceId 被一起恢复）→ **不覆盖原记录**，服务端生成新的设备 ID（UUID v4）新建记录，原设备 token 仍有效、两台设备的同步目录与记录互不影响；只要任一方没有指纹，仍按原逻辑使用上报的 `deviceId`（同 ID 覆盖，否则新建）。该设备的旧记录被替换：新 token、旧 token 全部失效、名称与配对时间更新。本次未上报指纹而同 `deviceId` 的记录有指纹时保留原指纹。并发配对同一指纹只会留下一条记录，各响应的设备 ID 一致，最终只有最后签发的 token 有效。
+- **响应**的 `deviceId` 是服务端实际使用的设备 ID（沿用的原 ID，或上条中服务端新生成的 ID）。App 按电脑保存（`deviceId_<serverId>`），之后配对这台电脑时上报它；旧服务端不返回时沿用本机 UUID。配对后的请求只凭 token 识别设备，App 本地不再用设备 ID。
+- **配对仍需 PIN / 一次性码**，流程不变；指纹只决定“沿用哪条设备记录”。指纹只存于 `devices.json`，不出现在任何接口响应（含 `/api/devices`）、本机管理页与日志中；日志只写“已识别为同一台手机，沿用设备 <ID>”。
+- **删除设备**（本机网页吊销）时连同其指纹一起删除：之后同一台手机重新配对不会被指纹“复活”为原设备，按新设备处理（重装后的 App 得到新设备 ID、新设备目录）。未重装的 App 用原 `deviceId` 重新配对仍会得到原 ID（原逻辑不变）。
+- **限制**：恢复出厂设置、更换 APK 签名（调试包 ↔ 正式包互相覆盖需先卸载）、切换 Android 用户 / 工作资料、Android 7 及以下（ANDROID_ID 不按签名区分，部分 ROM 重装后会变）时指纹会变或不可靠，按新设备处理：同步改用新的设备目录 `<手机名> (1)` 并全部重传，观看进度等按设备的数据不沿用（旧设备可在本机网页删除）。
 
 ## 4. 传输层
 
@@ -187,7 +201,7 @@ POST /api/pair
 | 方法 | 路径 | 鉴权 | 说明 |
 | ---- | ---- | ---- | ---- |
 | GET | `/api/ping` | 免鉴权 | 返回 `{id, name, version, minAppVersion, needPair}`（`minAppVersion` 见 02 §5.3）；带 token 时 `needPair` 反映该 token 是否有效 |
-| POST | `/api/pair` | 免鉴权（凭配对码） | 配对，返回长期 token |
+| POST | `/api/pair` | 免鉴权（凭配对码） | 配对，返回长期 token 与设备 ID（3.2、3.4） |
 | GET | `/api/devices` | 仅 127.0.0.1 | 已配对设备列表（本机网页使用） |
 | DELETE | `/api/devices/{id}` | 仅 127.0.0.1 | 吊销设备 |
 

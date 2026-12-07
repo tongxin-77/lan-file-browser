@@ -699,3 +699,91 @@ func TestSyncNoLeaks(t *testing.T) {
 		t.Errorf("日志含 token: %s", logBuf.String())
 	}
 }
+
+// 重装 App 后同指纹重新配对（01 §3.4、08 §9.8）：沿用原设备 ID，init 仍落在原设备目录、
+// 秒传与续传会话可复用，manifest 可见原记录；旧 token 失效。
+func TestSyncReinstallSameFingerprint(t *testing.T) {
+	e := newSyncEnv(t)
+	svc := e.s.Auth.(*auth.Service)
+	fp := strings.Repeat("c3", 32)
+	pair := func(deviceID string) (tok, id string) {
+		t.Helper()
+		pin, _ := svc.Codes.Current()
+		w := e.do("POST", "/api/pair", "", jsonBody(map[string]string{
+			"code": pin, "deviceName": "Mi 14", "deviceId": deviceID, "fingerprint": fp}))
+		if w.Code != 200 {
+			t.Fatalf("pair: %d %s", w.Code, w.Body)
+		}
+		r := decodeAs[struct{ Token, DeviceID string }](t, w)
+		return r.Token, r.DeviceID
+	}
+	old, oldID := pair("install-1")
+	rc := e.upload(old, "Camera/a.jpg", []byte("aaa"))
+	if rc.Path != "Mi 14/Camera/a.jpg" {
+		t.Fatalf("首次落地: %q", rc.Path)
+	}
+	half := []byte("bbbbbbbb")
+	id := e.begin(old, "Camera/b.jpg", half)
+	if w := e.put(old, id, 0, half[:4]); w.Code != 200 {
+		t.Fatalf("put: %d %s", w.Code, w.Body)
+	}
+
+	tok, newID := pair("install-2") // 重装：App 生成了新的 deviceId
+	if newID != oldID {
+		t.Fatalf("应沿用原设备 ID: %q want %q", newID, oldID)
+	}
+	if w := e.init(old, "up", "Camera/a.jpg", []byte("aaa")); w.Code != 401 {
+		t.Fatalf("旧 token 应失效: %d", w.Code)
+	}
+	w := e.init(tok, "up", "Camera/a.jpg", []byte("aaa"))
+	if r := decodeAs[initResp](t, w); w.Code != 200 || !r.Exists || r.Receipt.ItemID != rc.ItemID || r.Receipt.Path != rc.Path {
+		t.Fatalf("应秒传到原记录: %d %s", w.Code, w.Body)
+	}
+	w = e.init(tok, "up", "Camera/b.jpg", half)
+	if r := decodeAs[initResp](t, w); w.Code != 200 || r.UploadID != id || r.Offset != 4 {
+		t.Fatalf("应复用原上传会话: %d %s", w.Code, w.Body)
+	}
+	if rc2 := e.upload(tok, "Camera/c.jpg", []byte("ccc")); rc2.Path != "Mi 14/Camera/c.jpg" {
+		t.Fatalf("新文件应落在原设备目录: %q", rc2.Path)
+	}
+	w = e.do("GET", "/api/sync/manifest?share=up", tok, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"Mi 14/Camera/a.jpg"`) || strings.Contains(w.Body.String(), "(1)") {
+		t.Fatalf("manifest 应可见原记录: %d %s", w.Code, w.Body)
+	}
+}
+
+// 备份恢复到另一台手机（同 deviceId、不同指纹）：新设备拿到服务端生成的新 ID，
+// 原设备 token 仍有效，两台设备的同步目录互不影响（01 §3.4）。
+func TestSyncRestoredToOtherPhone(t *testing.T) {
+	e := newSyncEnv(t)
+	svc := e.s.Auth.(*auth.Service)
+	pair := func(name, fp string) (tok, id string) {
+		t.Helper()
+		pin, _ := svc.Codes.Current()
+		w := e.do("POST", "/api/pair", "", jsonBody(map[string]string{
+			"code": pin, "deviceName": name, "deviceId": "cloned", "fingerprint": fp}))
+		if w.Code != 200 {
+			t.Fatalf("pair: %d %s", w.Code, w.Body)
+		}
+		r := decodeAs[struct{ Token, DeviceID string }](t, w)
+		return r.Token, r.DeviceID
+	}
+	tokA, idA := pair("Mi 14", strings.Repeat("d4", 32))
+	rcA := e.upload(tokA, "Camera/a.jpg", []byte("aaa"))
+	tokB, idB := pair("Mi 15", strings.Repeat("e5", 32))
+	if idA != "cloned" || idB == idA || idB == "" {
+		t.Fatalf("设备 ID: %q %q", idA, idB)
+	}
+	if n := len(svc.Store.List()); n != 4 { // dev1、dev2 + 两台
+		t.Fatalf("应新增两条记录: %d", n)
+	}
+	if w := e.init(tokA, "up", "Camera/a.jpg", []byte("aaa")); w.Code != 200 || !decodeAs[initResp](t, w).Exists {
+		t.Fatalf("原设备 token 应仍有效并秒传: %d %s", w.Code, w.Body)
+	}
+	if rcB := e.upload(tokB, "Camera/a.jpg", []byte("aaa")); rcB.Path != "Mi 15/Camera/a.jpg" || rcB.ItemID == rcA.ItemID {
+		t.Fatalf("新设备应落在自己的设备目录: %+v", rcB)
+	}
+	if w := e.do("GET", "/api/sync/manifest?share=up", tokB, nil); strings.Contains(w.Body.String(), "Mi 14/") {
+		t.Fatalf("新设备 manifest 不应含原设备记录: %s", w.Body)
+	}
+}

@@ -33,10 +33,11 @@ func (s *Service) DeviceFromRequest(r *http.Request) (string, bool) {
 	return s.Store.Lookup(tok)
 }
 
-// Pair 校验来自 ip 的配对码并为设备签发 token。错误为 ErrBadCode / ErrLocked / 存储错误。
-func (s *Service) Pair(code, ip, deviceID, deviceName string) (string, error) {
+// Pair 校验来自 ip 的配对码并为设备签发 token，返回 token 与实际使用的设备 ID
+// （fingerprint 认出同一台手机时为原设备 ID，见 Store.AddDevice）。错误为 ErrBadCode / ErrLocked / 存储错误。
+func (s *Service) Pair(code, ip, deviceID, deviceName, fingerprint string) (tok, id string, err error) {
 	if err := s.Codes.Verify(code, ip); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return s.Store.Add(deviceID, deviceName)
+	return s.Store.AddDevice(deviceID, deviceName, fingerprint)
 }

@@ -30,6 +30,10 @@ type Device struct {
 	TokenHash  string    `json:"tokenHash"` // "sha256:<hex>"
 	CreatedAt  time.Time `json:"createdAt"`
 	LastSeen   time.Time `json:"lastSeen"`
+
+	// Fingerprint 是 App 上报的硬件指纹 sha256(ANDROID_ID:serverId)，用于重装后认出同一台手机
+	// （01 §3.4）；可选（旧文件与旧版 App 没有）。只存于此，不得出现在任何接口响应与日志中。
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // Store 是已配对设备表，持久化在 dir/devices.json，只存 token 哈希。
@@ -55,24 +59,51 @@ func OpenStore(dir string, now func() time.Time) (*Store, error) {
 	return s, nil
 }
 
-// Add 为设备生成新 token（同一 deviceId 覆盖旧记录），返回唯一一次的明文。
+// Add 等同于不带指纹的 AddDevice。
 func (s *Store) Add(deviceID, deviceName string) (string, error) {
+	tok, _, err := s.AddDevice(deviceID, deviceName, "")
+	return tok, err
+}
+
+// AddDevice 为设备生成新 token，返回唯一一次的明文与实际使用的设备 ID（01 §3.4）：
+// fingerprint 非空且与已有记录相同 → 沿用该记录的设备 ID；deviceID 的记录有不同的指纹 →
+// 服务端生成新设备 ID 新建记录（不覆盖原设备）；否则用 deviceID。
+// 该 ID 的旧记录被替换（旧 token 失效），名称与配对时间更新；本次未上报指纹时保留原指纹。
+func (s *Store) AddDevice(deviceID, deviceName, fingerprint string) (tok, id string, err error) {
 	b := make([]byte, 32)
 	rand.Read(b)
-	tok := base64.RawURLEncoding.EncodeToString(b)
+	tok = base64.RawURLEncoding.EncodeToString(b)
 	now := s.now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.devices = slices.DeleteFunc(s.devices, func(d Device) bool { return d.DeviceID == deviceID })
+	id = deviceID
+	if fingerprint != "" {
+		if i := slices.IndexFunc(s.devices, func(d Device) bool { return d.Fingerprint == fingerprint }); i >= 0 {
+			id = s.devices[i].DeviceID
+		} else if i := slices.IndexFunc(s.devices, func(d Device) bool { return d.DeviceID == id }); i >= 0 &&
+			s.devices[i].Fingerprint != "" {
+			// 同 deviceId、双方指纹不同（如备份恢复到另一台手机）：不覆盖原设备，另发新 ID
+			id = newDeviceID()
+		}
+	}
+	s.devices = slices.DeleteFunc(s.devices, func(d Device) bool {
+		if d.DeviceID != id {
+			return false
+		}
+		if fingerprint == "" {
+			fingerprint = d.Fingerprint
+		}
+		return true
+	})
 	s.devices = append(s.devices, Device{
-		DeviceID: deviceID, DeviceName: deviceName, TokenHash: hashToken(tok),
+		DeviceID: id, DeviceName: deviceName, TokenHash: hashToken(tok), Fingerprint: fingerprint,
 		CreatedAt: now, LastSeen: now,
 	})
 	if err := s.save(); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return tok, nil
+	return tok, id, nil
 }
 
 // Lookup 用常量时间比较查找 token 对应的设备，并节流更新 lastSeen。
@@ -121,6 +152,16 @@ func (s *Store) Revoke(deviceID string) (bool, error) {
 	return true, s.save()
 }
 
+// newDeviceID 生成随机 UUID v4（与 App 生成的格式相同）。
+func newDeviceID() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b)
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
 func hashToken(tok string) string {
 	sum := sha256.Sum256([]byte(tok))
 	return "sha256:" + hex.EncodeToString(sum[:])
@@ -151,5 +192,17 @@ func (s *Store) save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), filepath.Join(s.dir, devicesFile))
+	return renameRetry(tmp.Name(), filepath.Join(s.dir, devicesFile))
+}
+
+// renameRetry 同 config.renameRetry：Windows 上目标文件被杀毒/索引短暂占用时 rename 报拒绝访问，
+// 短暂重试（最多约 1 秒）。
+func renameRetry(from, to string) error {
+	for i := 0; ; i++ {
+		err := os.Rename(from, to)
+		if err == nil || i == 20 || !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
