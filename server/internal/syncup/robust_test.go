@@ -105,12 +105,20 @@ func TestVerifyLockedFileIsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := []VerifyItem{{ItemID: rc.ItemID, Size: rc.Size, SHA256: rc.SHA256}}
+	// 打开失败时的分类不依赖环境：文件仍在 → error（稍后重试），不是 missing。
+	if got := openFailure(sh.Root, rc.Path); got != "error" {
+		t.Errorf("打开失败但文件仍在: %s, want error", got)
+	}
 	h := lockFile(t, abs(sh.Root, rc.Path), 0)
-	got := s.Verify(t.Context(), "dev1", sh, item)[0].Status
-	windows.CloseHandle(h)
-	if got != "error" {
+	// 部分环境（CI 的 windows-latest）不拦截对独占文件的读取：此时 verify 能完整读到并核对内容，
+	// 返回 ok 是正确的，只跳过“占用 → error”这一断言。
+	if f, err := os.Open(abs(sh.Root, rc.Path)); err == nil {
+		f.Close()
+		t.Log("本环境不拦截对独占打开文件的读取，跳过占用断言")
+	} else if got := s.Verify(t.Context(), "dev1", sh, item)[0].Status; got != "error" {
 		t.Errorf("独占占用: %s, want error", got)
 	}
+	windows.CloseHandle(h)
 	if got := s.Verify(t.Context(), "dev1", sh, item)[0].Status; got != "ok" {
 		t.Errorf("释放后: %s", got)
 	}
