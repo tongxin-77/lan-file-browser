@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import 'api/lfb_client.dart';
 import 'models/server.dart';
@@ -11,6 +12,7 @@ import 'services/sync_foreground.dart';
 import 'services/update_checker.dart';
 import 'services/vault.dart';
 import 'theme.dart';
+import 'widgets/settings_sheet.dart';
 
 final navigatorKey = GlobalKey<NavigatorState>();
 final serverStore = ServerStore();
@@ -92,6 +94,18 @@ void openHome(SavedServer server, String token) {
   updateChecker.start(client); // 连接成功后检查更新与电脑端版本（02 §5）
   foregroundSync.attach(server, client).ignore();
 }
+
+/// 未连接电脑时（连接中页、连接页）右上角的设置：App 版本与检查更新，不经电脑（02 §5.2）。
+Widget offlineSettingsButton(BuildContext context) => IconButton(
+  tooltip: '设置',
+  color: NightColors.ash,
+  icon: const Icon(Icons.settings_outlined),
+  onPressed: () => showSettingsSheet(
+    context,
+    version: PackageInfo.fromPlatform().then((i) => i.version),
+    onCheck: updateChecker.checkNow,
+  ),
+);
 
 void showConnectPage({String? message}) {
   vaultController.lock();

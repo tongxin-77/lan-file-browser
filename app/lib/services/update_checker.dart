@@ -9,7 +9,8 @@ import '../models/server.dart';
 import '../widgets/update_dialog.dart';
 import 'app_update.dart';
 
-/// 连接成功后从 GitHub 检查 App 更新并检查电脑端版本兼容（02 §5.2、5.3），之后每天一次；失败静默。
+/// 从 GitHub 检查 App 更新，连着电脑时另检查电脑端版本兼容（02 §5.2、5.3）；
+/// 连接成功后或未连接时停在连接中页 / 连接页时检查，之后每天一次；失败静默。
 class UpdateChecker {
   UpdateChecker(this._context);
 
@@ -22,31 +23,41 @@ class UpdateChecker {
   bool _running = false;
   String? _skipped; // 本次运行中用户点过“稍后”的版本
   bool _serverWarned = false;
+  bool _recheck = false; // 检查进行中换了电脑：结束后以新电脑再查一次
 
-  /// 换到 [client] 所连电脑并立即检查一次；之后每小时看一下是否满 24 小时。
-  void start(LfbClient client) {
-    if (!identical(client, _client)) _lastCheck = null;
+  /// 换到 [client] 所连电脑并立即检查一次（满 24 小时才查）；[client] 为 null 表示未连接电脑，
+  /// 只查 GitHub，不重置 24 小时间隔。连上电脑后每小时看一下是否满 24 小时（整个进程一个定时器）。
+  void start([LfbClient? client]) {
+    if (client != null && !identical(client, _client)) {
+      _lastCheck = null;
+      if (_running) _recheck = true;
+    }
     _client = client;
-    _timer ??= Timer.periodic(const Duration(hours: 1), (_) => _maybeCheck());
+    if (client != null) {
+      _timer ??= Timer.periodic(const Duration(hours: 1), (_) => _maybeCheck());
+    }
     _maybeCheck();
   }
 
   Future<void> _maybeCheck() async {
-    final client = _client;
-    if (client == null || _running) return;
+    if (_running) return;
     if (!shouldCheckUpdate(_lastCheck, DateTime.now())) return;
     _running = true;
     _lastCheck = DateTime.now();
     try {
-      await _check(client);
+      await _check(_client);
     } on Object {
       // 检查失败静默忽略，不影响主功能
     } finally {
       _running = false;
+      if (_recheck) {
+        _recheck = false;
+        _maybeCheck();
+      }
     }
   }
 
-  Future<void> _check(LfbClient client) async {
+  Future<void> _check(LfbClient? client) async {
     final ping = await _ping(client);
     GithubRelease? latest;
     try {
@@ -70,8 +81,8 @@ class UpdateChecker {
 
   /// 设置里的“检查更新”（02 §5.2）：有新版直接弹更新框（返回 null），
   /// 否则返回给用户看的结果（[failed] 为真时面板另给“在浏览器中打开下载页”）；
-  /// 忽略“稍后”记录与 24 小时间隔。
-  Future<({String text, bool failed})?> checkNow(LfbClient client) async {
+  /// 忽略“稍后”记录与 24 小时间隔。未连接电脑时 [client] 为 null，只查 GitHub。
+  Future<({String text, bool failed})?> checkNow([LfbClient? client]) async {
     try {
       final ping = await _ping(client);
       final latest = await fetchRelease(await _currentVersion());
@@ -85,7 +96,8 @@ class UpdateChecker {
   }
 
   /// 电脑端版本与 minAppVersion 只用于兼容提示；连不上电脑不影响从 GitHub 检查。
-  Future<PingInfo?> _ping(LfbClient client) async {
+  Future<PingInfo?> _ping(LfbClient? client) async {
+    if (client == null) return null;
     try {
       return await client.ping();
     } on Object {

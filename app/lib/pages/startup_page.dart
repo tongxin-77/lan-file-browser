@@ -100,6 +100,7 @@ class _StartupPageState extends State<StartupPage> {
   Future<void> _fail(String message) async {
     final text = await connectionErrorText(message);
     if (!mounted) return;
+    updateChecker.start(); // 连不上电脑也检查 App 更新（02 §5.2）
     final delay = _retryDelays[_attempt.clamp(0, _retryDelays.length - 1)];
     _attempt++;
     setState(() {
@@ -143,9 +144,16 @@ class _StartupPageState extends State<StartupPage> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(24, 48, 24, 24),
           children: [
-            Text(
-              '正在连接「${server.name}」…',
-              style: Theme.of(context).textTheme.headlineSmall,
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '正在连接「${server.name}」…',
+                    style: Theme.of(context).textTheme.headlineSmall,
+                  ),
+                ),
+                offlineSettingsButton(context),
+              ],
             ),
             const SizedBox(height: 16),
             if (_busy)

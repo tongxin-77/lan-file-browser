@@ -89,7 +89,7 @@ App 直接从 GitHub 检查与下载更新，不经电脑端（电脑端的 `/ap
 
 | 项 | 设计 |
 | ---- | ---- |
-| 检查时机 | 连接电脑成功后 + 每 24h（`UpdateChecker`）；设置面板“检查更新”立即检查 |
+| 检查时机 | 连接电脑成功后 + 每 24h（`UpdateChecker`，整个进程一个每小时的定时器判断是否满 24h）；未连接电脑时停在连接中页（每次连接失败）或连接电脑页也自动检查（同样 24h 节流，只查 GitHub，不检查电脑端版本与 `minAppVersion`），之后连上电脑时换成该电脑重新检查一次（含电脑端兼容；“稍后”过的版本不再弹）；设置面板“检查更新”立即检查 |
 | 检查地址 | 与 5.1 相同的通道规则，按 App 自身版本（`PackageInfo.version`）决定：正式版 `GET https://api.github.com/repos/tongxin-77/lan-file-browser/releases/latest`（404 = 尚无正式版，视为无更新）；预发布版（带 `-`）`GET …/releases?per_page=20`，忽略草稿，在预发布与正式版中取 semver 最大者。`tag_name` 用 `semver.dart` 与当前版本比较 |
 | 请求 | 头 `Accept: application/vnd.github+json`、`User-Agent: lfb-app`，超时 15s；403 / 429 提示“GitHub 请求过于频繁，请稍后再试”；连不上 / 超时提示“无法访问 GitHub（可能需要代理）” |
 | abi 选择 | `device_info_plus` 读取 `supportedAbis`，优先 `arm64-v8a`，否则按设备偏好顺序；资产名 `lfb-app-<abi>.apk`。没有匹配的 APK 时更新框只提示并给“在浏览器中打开下载页” |
@@ -98,7 +98,7 @@ App 直接从 GitHub 检查与下载更新，不经电脑端（电脑端的 `/ap
 | 安装 | 校验通过后调用系统安装器：`REQUEST_INSTALL_PACKAGES` 权限，`FileProvider` 暴露缓存目录 `apk/`；首次需用户授予“安装未知应用” |
 | 浏览器兜底 | 检查失败（设置面板）、下载失败、无匹配 APK 时提供“在浏览器中打开下载页”：经 MethodChannel `openUrl` 用系统浏览器打开该版本 Release 页面（`html_url`；检查失败时为 Release 列表页） |
 | 提示方式 | 普通新版本：可关闭的对话框（“稍后”后本次运行不再自动提示该版本）；低于 `minAppVersion`：强提示（不可跳过；GitHub 不可达时仍弹出，只能去浏览器下载） |
-| 手动检查 | 首页右上角“设置”面板显示当前 App 版本，“检查更新”：有新版弹更新框；已是最新、失败原因在面板内显示，失败时另给浏览器按钮。连不上电脑不影响检查（`/api/ping` 只用于 `minAppVersion` 与电脑端版本兼容） |
+| 手动检查 | 首页右上角“设置”面板显示当前 App 版本，“检查更新”：有新版弹更新框；已是最新、失败原因在面板内显示，失败时另给浏览器按钮。连不上电脑不影响检查（`/api/ping` 只用于 `minAppVersion` 与电脑端版本兼容）。未连接电脑时连接中页（“正在连接…”）与连接电脑页右上角也有同一“设置”入口（App 版本、检查更新、浏览器兜底；不显示“同步到电脑”），只查 GitHub |
 
 **VPN 与 Wi-Fi 绑定**：App 在 Wi-Fi 下 `bindProcessToNetwork` 绑定 Wi-Fi 以绕过 VPN 连电脑（01 §7.1），访问 GitHub 也因此不走 VPN，国内网络下可能不可达。不为此改动绑定逻辑：失败时提示“可能需要代理”，并用系统浏览器兜底（浏览器是另一个进程，不受本 App 绑定影响）。
 
@@ -122,7 +122,7 @@ App 直接从 GitHub 检查与下载更新，不经电脑端（电脑端的 `/ap
 
 | 问题 | 方案 |
 | ---- | ---- |
-| GitHub API 未鉴权限 60 次/小时/IP | 服务端启动时 + 24h 一次；App 直连 GitHub，每台手机连接后 + 24h 一次（加手动检查），远低于上限；结果缓存 1h（管理页 / App 请求距上次检查超过 1h 才在后台重新检查，“检查更新”按钮除外）；请求带 `User-Agent: lfb-server`（App 为 `lfb-app`）；App 遇 403 / 429 提示稍后再试 |
+| GitHub API 未鉴权限 60 次/小时/IP | 服务端启动时 + 24h 一次；App 直连 GitHub，每台手机连接后（或未连接时停在连接中页 / 连接页）+ 24h 一次，连上电脑时最多再查一次（加手动检查），远低于上限；结果缓存 1h（管理页 / App 请求距上次检查超过 1h 才在后台重新检查，“检查更新”按钮除外）；请求带 `User-Agent: lfb-server`（App 为 `lfb-app`）；App 遇 403 / 429 提示稍后再试 |
 | 国内访问 GitHub 慢 / 不通 | `config.json` 的 `update.mirror`：把资产下载地址中的 `https://github.com/` 替换为该前缀（加速代理填 `https://代理/https://github.com/`，自建镜像按 GitHub 路径布局），为空时直连；API 请求不走镜像；下载后必须校验 sha256。`update.enabled`（默认 `true`）为 `false` 时不检查 |
 | 检查失败 | 静默忽略，记录日志，不影响主功能 |
 

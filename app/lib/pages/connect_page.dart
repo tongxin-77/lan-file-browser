@@ -45,6 +45,7 @@ class _ConnectPageState extends State<ConnectPage> {
   @override
   void initState() {
     super.initState();
+    updateChecker.start(); // 未连接电脑时也检查 App 更新（02 §5.2）
     serverStore.paired().then((list) {
       if (mounted) setState(() => _saved = list);
     });
@@ -194,7 +195,12 @@ class _ConnectPageState extends State<ConnectPage> {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(24, 48, 24, 16),
                 children: [
-                  Text('连接电脑', style: text.headlineMedium),
+                  Row(
+                    children: [
+                      Expanded(child: Text('连接电脑', style: text.headlineMedium)),
+                      offlineSettingsButton(context),
+                    ],
+                  ),
                   const SizedBox(height: 12),
                   const Text(
                     '在电脑上打开 LAN File Browser，扫描显示的二维码；'
