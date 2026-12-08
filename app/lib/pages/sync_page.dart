@@ -231,7 +231,7 @@ class _SyncPageState extends State<SyncPage> {
 
   Future<void> _togglePause(SyncTask t) async {
     if (!t.paused) _ctl!.stop(t.id);
-    await _db!.setPaused(t.id, !t.paused, '已暂停');
+    await _db!.setPaused(t.id, !t.paused);
     await refreshSyncSchedule(_db);
     await _reload();
   }
@@ -393,7 +393,11 @@ class _SyncPageState extends State<SyncPage> {
     } else if (busy) {
       status = r.phase ?? '';
     } else if (t.paused) {
-      status = '已暂停：${t.pauseReason ?? ''}';
+      final reason = t.pauseReason;
+      // 手动暂停没有原因（旧版本记为“已暂停”）
+      status = reason == null || reason.isEmpty || reason == '已暂停'
+          ? '已暂停'
+          : '已暂停：$reason';
     } else {
       status = r.message ?? _lastSync(t);
     }

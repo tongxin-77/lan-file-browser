@@ -436,7 +436,11 @@ class _FolderPickerPageState extends State<FolderPickerPage> {
       child: Scaffold(
         appBar: AppBar(
           title: Text(
-            dir == null ? '选择手机文件夹' : dir.substring(dir.lastIndexOf('/') + 1),
+            dir == null
+                ? '选择手机文件夹'
+                : _roots.contains(dir)
+                ? _rootLabel(dir)
+                : dir.substring(dir.lastIndexOf('/') + 1),
           ),
         ),
         body: Column(
